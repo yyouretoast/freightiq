@@ -76,6 +76,8 @@ def test_semantic_retrieval():
     first_doc = result.split("---")[0]
     print(first_doc.strip())
     assert len(result) > 100, "Semantic search returned empty or corrupted candidate pool."
+    assert "Error" not in result, f"Semantic search returned an error: {result}"
+    assert "Carrier Name:" in result, "Semantic search output missing expected 'Carrier Name:' profile structure."
     print("[OK] Semantic retrieval and neural cross-encoder re-ranking validated successfully.")
 
 def test_web_search():
@@ -133,6 +135,7 @@ def test_agent_graph():
     events = graph.stream({"messages": [HumanMessage(content=prompt)]}, config={"recursion_limit": 10}, stream_mode="updates")
     
     tool_executed = False
+    triggered_tools = []
     agent_replied = False
     
     for event in events:
@@ -140,6 +143,7 @@ def test_agent_graph():
             if node_name == "tools":
                 for msg in node_output.get("messages", []):
                     print(f"Agent Action: Tool Triggered -> {msg.name}")
+                    triggered_tools.append(msg.name)
                     tool_executed = True
             elif node_name == "agent":
                 messages = node_output.get("messages", [])
@@ -148,6 +152,9 @@ def test_agent_graph():
                     agent_replied = True
                     
     assert tool_executed, "Agent failed to autonomously select and trigger the SQL retrieval tool."
+    assert "carrier_sql_query" in triggered_tools, (
+        f"Expected 'carrier_sql_query' in triggered tools, got: {triggered_tools}"
+    )
     assert agent_replied, "Agent failed to output a final synthesized response."
     print("[OK] Agent Graph Tool-Selection and Routing validated successfully.")
 

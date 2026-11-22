@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
 from rag.reranker import rerank_documents
 from rag.retriever import query_carriers_sql
-from rag.utils import save_feedback
+from rag.utils import load_feedback, save_feedback
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(threadName)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -93,13 +93,22 @@ def main():
     print("\n=== CONCURRENCY STRESS TEST SUMMARY ===")
     print(f"Total spawned workers: {num_workers}")
     print(f"Successful executions: {success_count}")
-    
-    # Clean up test feedback file
-    if os.path.exists(TEST_FEEDBACK_PATH):
-        try:
-            os.remove(TEST_FEEDBACK_PATH)
-        except Exception as cleanup_e:
-            print(f"[WARN] Failed to remove test feedback file: {cleanup_e}")
+
+    try:
+        saved_records = load_feedback(filepath=TEST_FEEDBACK_PATH)
+        assert len(saved_records) == num_workers, (
+            f"Feedback write loss detected: expected {num_workers}, found {len(saved_records)}"
+        )
+    finally:
+        if os.path.exists(TEST_FEEDBACK_PATH):
+            try:
+                os.remove(TEST_FEEDBACK_PATH)
+            except Exception as cleanup_e:
+                print(f"[WARN] Failed to remove test feedback file: {cleanup_e}")
+        if os.getenv("GROQ_API_KEY"):
+            from agent.nodes import reset_active_models
+
+            reset_active_models()
 
     if success_count == num_workers:
         print("[SUCCESS] ALL workers completed operations with ZERO errors under load! Thread-safety verified.")

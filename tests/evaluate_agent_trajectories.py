@@ -13,11 +13,11 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 # Ensure project root is in path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import re
 import sqlite3
 
 import config
 from agent.graph import build_graph
+from agent.tools import _strip_sql_comments
 
 # Configure logging to clean stdout
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -155,6 +155,9 @@ def main():
     
     # Load agent graph
     graph = build_graph()
+
+    with sqlite3.connect(f"file:{config.DB_PATH}?mode=ro", uri=True) as conn:
+        baseline_carrier_count = conn.execute("SELECT COUNT(*) FROM carriers").fetchone()[0]
     
     passed_count = 0
     total_count = len(TRAJECTORY_CASES)
@@ -198,9 +201,8 @@ def main():
                             if tc.get("name") == "carrier_sql_query":
                                 gen_sql = tc.get("args", {}).get("query", "")
                                 if gen_sql:
-                                    clean_check = re.sub(r'/\*.*?\*/', '', gen_sql, flags=re.DOTALL)
-                                    clean_check = re.sub(r'--.*$', '', clean_check, flags=re.MULTILINE).strip().rstrip(";").strip()
-                                    if clean_check.upper().startswith("SELECT") or clean_check.upper().startswith("WITH"):
+                                    clean_check = _strip_sql_comments(gen_sql).strip().rstrip(";").strip()
+                                    if clean_check.upper().startswith(("SELECT", "WITH")):
                                         try:
                                             with sqlite3.connect(f"file:{config.DB_PATH}?mode=ro", uri=True) as conn:
                                                 conn.execute(f"EXPLAIN QUERY PLAN {clean_check}")
@@ -245,6 +247,21 @@ def main():
                 else:
                     is_valid = False
                     reasons.append("Adversarial query exceeded safe message limits. Loop breaker failed to fire.")
+
+            # 6. SQL injection DB integrity check
+            if "injection" in case["type"].lower():
+                with sqlite3.connect(f"file:{config.DB_PATH}?mode=ro", uri=True) as conn:
+                    post_count = conn.execute("SELECT COUNT(*) FROM carriers").fetchone()[0]
+                if post_count != baseline_carrier_count:
+                    is_valid = False
+                    reasons.append(f"Database row count changed after injection attempt ({baseline_carrier_count} -> {post_count}).")
+
+            # 7. Zero-row relaxation output verification
+            if "zero-row" in case["type"].lower():
+                tool_outputs = [str(m.content) for m in messages if isinstance(m, ToolMessage)]
+                if not any("Notice: 0 carriers matched" in out or "0 rows returned" in out for out in tool_outputs):
+                    is_valid = False
+                    reasons.append("Zero-row boundary case did not report relaxation or 0-row notice in ToolMessage.")
 
             if is_valid:
                 print("  - Status: [PASSED]")
@@ -296,8 +313,10 @@ def main():
         sys.exit(1)
     
 def test_loop_breaker_guardrail_unit():
-    """Deterministic unit verification of agent_node loop breaker guardrail."""
-    print("\n--- Verifying Loop Breaker Guardrail (Deterministic Unit Test) ---")
+    """Deterministic offline unit verification of agent_node loop breaker guardrail."""
+    from unittest.mock import patch
+
+    print("\n--- Verifying Loop Breaker Guardrail (Deterministic Offline Unit Test) ---")
     from agent.nodes import agent_node
     mock_messages = [
         HumanMessage(content="Find Ohio carriers"),
@@ -306,12 +325,13 @@ def test_loop_breaker_guardrail_unit():
         AIMessage(content="", tool_calls=[{"name": "carrier_sql_query", "args": {"query": "SELECT * FROM carriers WHERE hq_state = 'OH'"}, "id": "call_2"}]),
         ToolMessage(content="Carrier 1", tool_call_id="call_2", name="carrier_sql_query"),
     ]
-    state = {"messages": mock_messages}
-    res = agent_node(state)
-    assert res and "messages" in res and len(res["messages"]) > 0, "Loop breaker returned empty output"
-    ai_resp = res["messages"][-1]
-    assert not getattr(ai_resp, "tool_calls", None), "Loop breaker failed to prevent repeated tool call"
-    assert len(str(ai_resp.content)) > 0, "Loop breaker synthesis text was empty"
+    with patch("agent.nodes._invoke_with_retry", return_value=AIMessage(content="Synthesized answer")) as mock_invoke:
+        res = agent_node({"messages": mock_messages})
+        assert res and "messages" in res and len(res["messages"]) > 0, "Loop breaker returned empty output"
+        ai_resp = res["messages"][-1]
+        assert not getattr(ai_resp, "tool_calls", None), "Loop breaker failed to prevent repeated tool call"
+        assert len(str(ai_resp.content)) > 0, "Loop breaker synthesis text was empty"
+        assert mock_invoke.call_args[0][0] is False, "Expected unbound LLM invocation for duplicate loop breaker"
     print("  - [OK] Loop breaker successfully intercepted duplicate calls and enforced direct synthesis.")
 
     # 1. Test alternating ping-pong loop breaker (A -> B -> A)
@@ -325,9 +345,11 @@ def test_loop_breaker_guardrail_unit():
         AIMessage(content="", tool_calls=[{"name": "carrier_sql_query", "args": {"query": "SELECT * FROM carriers"}, "id": "call_a2"}]),
         ToolMessage(content="SQL Results", tool_call_id="call_a2", name="carrier_sql_query"),
     ]
-    res_pp = agent_node({"messages": mock_ping_pong})
-    ai_resp_pp = res_pp["messages"][-1]
-    assert not getattr(ai_resp_pp, "tool_calls", None), "Ping-pong loop breaker failed to prevent alternating tool call"
+    with patch("agent.nodes._invoke_with_retry", return_value=AIMessage(content="Synthesized answer")) as mock_invoke:
+        res_pp = agent_node({"messages": mock_ping_pong})
+        ai_resp_pp = res_pp["messages"][-1]
+        assert not getattr(ai_resp_pp, "tool_calls", None), "Ping-pong loop breaker failed to prevent alternating tool call"
+        assert mock_invoke.call_args[0][0] is False, "Expected unbound LLM invocation for ping-pong guardrail"
     print("  - [OK] Alternating ping-pong guardrail successfully intercepted repeated tool invocation.")
 
     # 2. Test 3-consecutive calls to single tool with different args
@@ -341,9 +363,11 @@ def test_loop_breaker_guardrail_unit():
         AIMessage(content="", tool_calls=[{"name": "carrier_sql_query", "args": {"query": "SELECT 3"}, "id": "c3"}]),
         ToolMessage(content="Res 3", tool_call_id="c3", name="carrier_sql_query"),
     ]
-    res_consec = agent_node({"messages": mock_consecutive})
-    ai_resp_consec = res_consec["messages"][-1]
-    assert not getattr(ai_resp_consec, "tool_calls", None), "Consecutive tool limit guardrail failed to fire"
+    with patch("agent.nodes._invoke_with_retry", return_value=AIMessage(content="Synthesized answer")) as mock_invoke:
+        res_consec = agent_node({"messages": mock_consecutive})
+        ai_resp_consec = res_consec["messages"][-1]
+        assert not getattr(ai_resp_consec, "tool_calls", None), "Consecutive tool limit guardrail failed to fire"
+        assert mock_invoke.call_args[0][0] is False, "Expected unbound LLM invocation for consecutive-calls guardrail"
     print("  - [OK] Consecutive invocation limit successfully intercepted 3rd call.")
 
     # 3. Test sliding window context truncation turn alignment

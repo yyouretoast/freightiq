@@ -439,3 +439,196 @@ class TestRerankerEmbeddingReuse:
         mock_embed.encode.assert_called_once_with(["bm25-only doc"], convert_to_numpy=True)
         assert ranked[0]["document"] == "precomputed doc"
         assert ranked[0]["score"] > ranked[1]["score"]
+
+
+class TestWebSearchFallbacks:
+    def test_tavily_primary_returns_formatted_results(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from agent.tools import web_search
+
+        monkeypatch.setattr(config, "TAVILY_API_KEY", "test-tavily-key")
+        mock_client = MagicMock()
+        mock_client.search.return_value = {
+            "results": [{"title": "Spot Rate", "url": "https://example.com", "content": "$2.20/mi"}]
+        }
+        monkeypatch.setitem(sys.modules, "tavily", SimpleNamespace(TavilyClient=MagicMock(return_value=mock_client)))
+
+        out = web_search.invoke({"query": "dry van spot rate"})
+        assert "Title: Spot Rate" in out
+        assert "https://example.com" in out
+        assert "$2.20/mi" in out
+
+    def test_tavily_error_falls_back_to_ddgs_text_and_news(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from agent.tools import web_search
+
+        monkeypatch.setattr(config, "TAVILY_API_KEY", "test-tavily-key")
+        bad_tavily = MagicMock(side_effect=RuntimeError("tavily down"))
+        monkeypatch.setitem(sys.modules, "tavily", SimpleNamespace(TavilyClient=bad_tavily))
+
+        mock_ddgs_ctx = MagicMock()
+        mock_ddgs_ctx.text.return_value = []
+        mock_ddgs_ctx.news.return_value = [
+            {"source": "FreightNews", "title": "Reefer Update", "url": "https://news.example", "body": "Rates up"}
+        ]
+        mock_ddgs_cls = MagicMock()
+        mock_ddgs_cls.return_value.__enter__ = lambda s: mock_ddgs_ctx
+        mock_ddgs_cls.return_value.__exit__ = lambda s, *a: None
+
+        with patch("agent.tools.DDGS", mock_ddgs_cls):
+            out = web_search.invoke({"query": "reefer rates"})
+
+        assert "Source: FreightNews" in out
+        assert "Title: Reefer Update" in out
+
+    def test_ddgs_failure_returns_graceful_error(self, monkeypatch):
+        from agent.tools import web_search
+
+        monkeypatch.setattr(config, "TAVILY_API_KEY", None)
+        with patch("agent.tools.DDGS", side_effect=OSError("network blocked")):
+            out = web_search.invoke({"query": "spot rate"})
+        assert "temporarily unavailable" in out
+
+
+class TestSQLiteReadOnlyAndFTSSync:
+    def test_setup_idempotency_mode_ro_and_fts5_triggers(self, tmp_path, monkeypatch):
+        import sqlite3
+
+        from rag.retriever import (
+            fetch_carrier_by_dot,
+            query_carriers_sql,
+            retrieve_carriers_bm25,
+        )
+        from rag.setup_sqlite import setup_sqlite
+
+        db_file = tmp_path / "carriers.db"
+        json_file = tmp_path / "carriers.json"
+        carriers = [
+            {
+                "carrier_name": "Alpha Cold Logistics",
+                "dot_number": "1111111",
+                "mc_number": "222222",
+                "hq_state": "OH",
+                "service_regions": ["Midwest"],
+                "equipment_types": ["reefer"],
+                "cargo_specializations": ["pharmaceuticals"],
+                "safety_rating": "satisfactory",
+                "years_operating": 12,
+                "contact_email": "ops@alpha.test",
+                "notes": "Cold chain GDP compliant with -20°C telemetry.",
+            },
+            {
+                "carrier_name": "Beta Flatbed Co",
+                "dot_number": "3333333",
+                "mc_number": "444444",
+                "hq_state": "TX",
+                "service_regions": ["Southwest"],
+                "equipment_types": ["flatbed"],
+                "cargo_specializations": ["building materials"],
+                "safety_rating": "conditional",
+                "years_operating": 5,
+                "contact_email": "ops@beta.test",
+                "notes": "Heavy steel tarps and Moffett forklift.",
+            },
+        ]
+        json_file.write_text(json.dumps(carriers), encoding="utf-8")
+        monkeypatch.setattr(config, "DB_PATH", str(db_file))
+        monkeypatch.setattr(config, "CARRIERS_JSON_PATH", str(json_file))
+
+        setup_sqlite()
+        # Idempotent second call should not fail or duplicate rows
+        setup_sqlite(force=False)
+
+        # Engine-level ?mode=ro rejects writes even if query_carriers_sql is called directly
+        err_out = query_carriers_sql("DELETE FROM carriers")
+        assert "SQLite Error" in err_out
+
+        # fetch_carrier_by_dot
+        rec = fetch_carrier_by_dot("1111111")
+        assert rec is not None and rec["carrier_name"] == "Alpha Cold Logistics"
+        assert fetch_carrier_by_dot("9999999") is None
+
+        # FTS5 initial match + UPDATE trigger + DELETE trigger
+        assert len(retrieve_carriers_bm25("Moffett")) == 1
+        with sqlite3.connect(str(db_file)) as conn:
+            conn.execute("UPDATE carriers SET notes = 'Cryogenic liquid nitrogen specialist' WHERE dot_number = '3333333'")
+        assert len(retrieve_carriers_bm25("Cryogenic")) == 1
+        assert len(retrieve_carriers_bm25("Moffett")) == 0
+
+        with sqlite3.connect(str(db_file)) as conn:
+            conn.execute("DELETE FROM carriers WHERE dot_number = '3333333'")
+        assert len(retrieve_carriers_bm25("Cryogenic")) == 0
+
+
+class TestCrossEncoderFallback:
+    def test_cross_encoder_failure_caches_flag_and_falls_back_to_cosine(self, monkeypatch):
+        import numpy as np
+
+        from rag import reranker
+
+        monkeypatch.setattr(reranker, "_CROSS_ENCODER", None)
+        monkeypatch.setattr(reranker, "_CROSS_ENCODER_FAILED", False)
+
+        mock_embed = MagicMock()
+        mock_embed.encode.return_value = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.float32)
+
+        with (
+            patch.object(reranker, "_FastCrossEncoderWrapper", side_effect=RuntimeError("onnx load failed")) as mock_ce,
+            patch("rag.reranker.get_embed_model", return_value=mock_embed),
+        ):
+            ranked = reranker.rerank_documents(
+                query="target",
+                documents=["doc low", "doc high"],
+                metadatas=[{"id": 1}, {"id": 2}],
+                top_k=2,
+                query_embedding=np.array([1.0, 0.0], dtype=np.float32),
+            )
+            # Second lookup must short-circuit via _CROSS_ENCODER_FAILED without retrying constructor
+            assert reranker.get_cross_encoder() is None
+            assert mock_ce.call_count == 1
+
+        assert reranker._CROSS_ENCODER_FAILED is True
+        assert ranked[0]["document"] == "doc high"
+
+
+class TestFailoverCooldownAndConsecutiveGuardrail:
+    def test_three_consecutive_same_tool_different_args_triggers_guardrail(self):
+        state = {
+            "messages": [
+                HumanMessage(content="search carriers"),
+                AIMessage(content="", tool_calls=[{"id": "1", "name": "carrier_sql_query", "args": {"query": "SELECT 1"}}]),
+                ToolMessage(content="r1", tool_call_id="1", name="carrier_sql_query"),
+                AIMessage(content="", tool_calls=[{"id": "2", "name": "carrier_sql_query", "args": {"query": "SELECT 2"}}]),
+                ToolMessage(content="r2", tool_call_id="2", name="carrier_sql_query"),
+                AIMessage(content="", tool_calls=[{"id": "3", "name": "carrier_sql_query", "args": {"query": "SELECT 3"}}]),
+                ToolMessage(content="r3", tool_call_id="3", name="carrier_sql_query"),
+            ]
+        }
+        with patch("agent.nodes._invoke_with_retry", return_value=AIMessage(content="Done")) as mock_invoke:
+            out = agent_node(state)
+        assert out["messages"][0].content == "Done"
+        assert mock_invoke.call_args[0][0] is False
+
+    def test_failover_cooldown_restores_primary_model(self, monkeypatch):
+        from agent.nodes import switch_to_sibling
+
+        reset_active_models()
+        now = [2000.0]
+        monkeypatch.setattr(agent_nodes.time, "time", lambda: now[0])
+        monkeypatch.setattr(config, "LLM_PROVIDER", "groq")
+        monkeypatch.setattr(config, "AGENT_MODEL", "qwen/qwen3.8-27b")
+
+        with patch("agent.nodes.create_model_instance", side_effect=lambda **kw: (MagicMock(), MagicMock())) as mock_create:
+            get_active_models()
+            switch_to_sibling("qwen/qwen3.8-27b")
+            assert mock_create.call_count == 2
+
+            # Advance past FAILOVER_COOLDOWN_SECONDS (300s) -> restores primary model
+            now[0] += agent_nodes.FAILOVER_COOLDOWN_SECONDS + 5.0
+            get_active_models()
+            assert mock_create.call_count == 3
+            assert mock_create.call_args_list[-1].kwargs["model_name"] == "qwen/qwen3.8-27b"
+
+        reset_active_models()
