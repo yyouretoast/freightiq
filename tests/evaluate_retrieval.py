@@ -383,17 +383,24 @@ def run_reranked_hybrid_search(query, k=5, force_cosine=False):
         results = collection.query(
             query_embeddings=[query_vector],
             n_results=min(config.SEMANTIC_POOL_SIZE * 2, total_docs),
-            include=["documents", "metadatas"]
+            include=["documents", "metadatas", "embeddings"]
         )
         if results and results["documents"] and results["documents"][0]:
-            for doc, meta in zip(results["documents"][0], results["metadatas"][0]):
+            embs_outer = results.get("embeddings")
+            doc_embs = (
+                embs_outer[0]
+                if embs_outer is not None and len(embs_outer) > 0
+                else [None] * len(results["documents"][0])
+            )
+            for doc, meta, emb in zip(results["documents"][0], results["metadatas"][0], doc_embs):
                 dense_cands.append({
                     "dot_number": str(meta["dot_number"]),
                     "carrier_name": meta.get("carrier_name", ""),
                     "hq_state": meta.get("hq_state", ""),
                     "safety_rating": meta.get("safety_rating", ""),
                     "document": doc,
-                    "metadata": meta
+                    "metadata": meta,
+                    "embedding": emb,
                 })
                 
     fused = reciprocal_rank_fusion(bm25_cands, dense_cands, k=60, top_n=config.SEMANTIC_POOL_SIZE)
@@ -402,9 +409,11 @@ def run_reranked_hybrid_search(query, k=5, force_cosine=False):
         
     docs = [c["document"] for c in fused]
     metadatas = [c["metadata"] for c in fused]
+    doc_embeddings = [c.get("embedding") for c in fused]
     
     ranked = rerank_documents(
         query, docs, metadatas, top_k=k,
+        doc_embeddings=doc_embeddings,
         query_embedding=query_vector,
         force_cosine=force_cosine
     )

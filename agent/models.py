@@ -78,12 +78,14 @@ def create_model_instance(
         # Groq on-demand tier enforces a strict 1,000 Output Tokens Per Minute (OTPM) ceiling.
         # Cap Groq to 950 tokens to prevent 429 rate limit rejections.
         groq_tokens = min(max_tokens, 950) if max_tokens else 950
+        reasoning_effort = "none" if "qwen" in model.lower() else "low"
         llm = ChatGroq(
             model=model,
             groq_api_key=key,
             temperature=temperature,
             max_tokens=groq_tokens,
             streaming=streaming,
+            reasoning_effort=reasoning_effort,
             request_timeout=30.0
         )
         return llm, bind_tools_safely(llm)

@@ -5,35 +5,35 @@
       "hit@3": 1.0,
       "hit@5": 1.0,
       "mrr": 1.0,
-      "latency_ms": 4.38
+      "latency_ms": 3.65
     },
     "ChromaDB Base Vector": {
       "hit@1": 0.317,
       "hit@3": 0.567,
       "hit@5": 0.683,
       "mrr": 0.445,
-      "latency_ms": 16.01
+      "latency_ms": 17.06
     },
     "FTS5 Lexical Search (BM25)": {
       "hit@1": 0.467,
       "hit@3": 0.583,
       "hit@5": 0.667,
       "mrr": 0.535,
-      "latency_ms": 9.89
+      "latency_ms": 6.7
     },
     "Reranked Search (Cosine)": {
       "hit@1": 0.317,
       "hit@3": 0.567,
       "hit@5": 0.7,
       "mrr": 0.449,
-      "latency_ms": 505.57
+      "latency_ms": 302.16
     },
     "Reranked Hybrid (Cross-Encoder)": {
       "hit@1": 0.717,
       "hit@3": 0.833,
       "hit@5": 0.883,
       "mrr": 0.781,
-      "latency_ms": 540.1
+      "latency_ms": 501.06
     }
   },
   "categories": {
@@ -43,35 +43,35 @@
         "hit@3": 1.0,
         "hit@5": 1.0,
         "mrr": 1.0,
-        "latency_ms": 4.24
+        "latency_ms": 3.26
       },
       "ChromaDB Base Vector": {
         "hit@1": 0.35,
         "hit@3": 0.65,
         "hit@5": 0.75,
         "mrr": 0.508,
-        "latency_ms": 12.72
+        "latency_ms": 18.86
       },
       "FTS5 Lexical Search (BM25)": {
         "hit@1": 0.65,
         "hit@3": 0.85,
         "hit@5": 0.95,
         "mrr": 0.756,
-        "latency_ms": 9.78
+        "latency_ms": 7.89
       },
       "Reranked Search (Cosine)": {
         "hit@1": 0.35,
         "hit@3": 0.65,
         "hit@5": 0.8,
-        "mrr": 0.518,
-        "latency_ms": 450.77
+        "mrr": 0.521,
+        "latency_ms": 335.56
       },
       "Reranked Hybrid (Cross-Encoder)": {
         "hit@1": 0.9,
         "hit@3": 1.0,
         "hit@5": 1.0,
         "mrr": 0.942,
-        "latency_ms": 482.35
+        "latency_ms": 484.02
       }
     },
     "Qualitative": {
@@ -80,35 +80,35 @@
         "hit@3": 1.0,
         "hit@5": 1.0,
         "mrr": 1.0,
-        "latency_ms": 4.61
+        "latency_ms": 4.33
       },
       "ChromaDB Base Vector": {
         "hit@1": 0.45,
         "hit@3": 0.65,
         "hit@5": 0.85,
         "mrr": 0.568,
-        "latency_ms": 14.28
+        "latency_ms": 16.91
       },
       "FTS5 Lexical Search (BM25)": {
         "hit@1": 0.6,
         "hit@3": 0.6,
         "hit@5": 0.65,
         "mrr": 0.61,
-        "latency_ms": 8.39
+        "latency_ms": 6.31
       },
       "Reranked Search (Cosine)": {
         "hit@1": 0.45,
         "hit@3": 0.65,
         "hit@5": 0.85,
         "mrr": 0.568,
-        "latency_ms": 476.93
+        "latency_ms": 296.03
       },
       "Reranked Hybrid (Cross-Encoder)": {
         "hit@1": 0.65,
         "hit@3": 0.8,
         "hit@5": 0.85,
         "mrr": 0.727,
-        "latency_ms": 515.4
+        "latency_ms": 523.46
       }
     },
     "Hybrid": {
@@ -117,35 +117,35 @@
         "hit@3": 1.0,
         "hit@5": 1.0,
         "mrr": 1.0,
-        "latency_ms": 4.27
+        "latency_ms": 3.38
       },
       "ChromaDB Base Vector": {
         "hit@1": 0.15,
         "hit@3": 0.4,
         "hit@5": 0.45,
         "mrr": 0.26,
-        "latency_ms": 21.02
+        "latency_ms": 15.42
       },
       "FTS5 Lexical Search (BM25)": {
         "hit@1": 0.15,
         "hit@3": 0.3,
         "hit@5": 0.4,
         "mrr": 0.239,
-        "latency_ms": 11.49
+        "latency_ms": 5.91
       },
       "Reranked Search (Cosine)": {
         "hit@1": 0.15,
         "hit@3": 0.4,
         "hit@5": 0.45,
         "mrr": 0.26,
-        "latency_ms": 589.01
+        "latency_ms": 274.91
       },
       "Reranked Hybrid (Cross-Encoder)": {
         "hit@1": 0.6,
         "hit@3": 0.7,
         "hit@5": 0.8,
         "mrr": 0.675,
-        "latency_ms": 622.55
+        "latency_ms": 495.69
       }
     }
   },

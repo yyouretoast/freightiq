@@ -163,12 +163,12 @@ TOOL_META = {
 }
 
 # Dynamic checks for reranker model configuration & feedback logs size
-cross_encoder_name = getattr(config, "CROSS_ENCODER_MODEL_NAME", "cross-encoder/ms-marco-MiniLM-L-6-v2").split("/")[-1]
-reranker_status = f"Cross-Encoder ({cross_encoder_name})"
+reranker_status = "ONNX MiniLM-L6"
 reranker_class = "status-ok"
 
 feedback_data = load_feedback()
 feedback_count = len(feedback_data)
+feedback_label = "1 entry" if feedback_count == 1 else f"{feedback_count} entries"
 
 semantic_search_desc = f"FTS5 BM25 + ChromaDB + {reranker_status}"
 
@@ -248,15 +248,14 @@ with st.sidebar:
         <div style="margin-bottom: 8px;"><span class="status-badge {status_class}">Model: {status_text}</span></div>
         <div style="margin-bottom: 8px;"><span class="status-badge {reranker_class}">Re-ranker: {reranker_status}</span></div>
         <div style="font-size: 0.72rem; color: rgba(255,255,255,0.4); margin-top: 4px; margin-left: 2px;">
-            Feedback Logs: {feedback_count} entries
+            Feedback Logs: {feedback_label}
         </div>
         {counter_html}
     </div>
-    <div class="sidebar-section">
-        <div class="sidebar-title">Available Tools</div>
-        {tool_items_html}
-    </div>
     """, unsafe_allow_html=True)
+
+    with st.expander(f"Available Tools ({len(TOOLS)})", expanded=False):
+        st.markdown(tool_items_html, unsafe_allow_html=True)
 
     if not has_active_key:
         st.warning(f"Provide an API key for {selected_provider_label} above or set it in your `.env` to enable the agent.")
@@ -291,7 +290,7 @@ for idx, message in enumerate(st.session_state.messages):
                         <span class="tool-badge">{badge_label}</span>
                         <span class="tool-name">{tool_icon} {t_name}</span>
                     </div>
-                    <div class="tool-output">{tool_call["output"]}</div>
+                    <pre class="tool-output">{tool_call["output"]}</pre>
                 </div>""", unsafe_allow_html=True)
             st.write(format_message_content(message.content))
 
@@ -301,13 +300,13 @@ if not st.session_state.messages:
     col1, col2, col3 = st.columns([1, 1, 1])
     clicked_query = None
     with col1:
-        if st.button("🚛 FL Produce & Freight Class", key="chip_fl", use_container_width=True):
+        if st.button("🚛 FL Produce + Class", key="chip_fl", use_container_width=True):
             clicked_query = "Find a carrier located in Florida (FL) that handles fresh produce. What are their DOT and MC numbers, and how many years have they been operating? Also, what is the freight class for a 220 lbs crate of fresh produce measuring 36x36x36 inches?"
     with col2:
-        if st.button("🛡️ FMCSA Authority Verification", key="chip_fmcsa", use_container_width=True):
+        if st.button("🛡️ Check USDOT Safety", key="chip_fmcsa", use_container_width=True):
             clicked_query = "Verify the FMCSA operating authority, active insurance, and safety rating for USDOT 2942444."
     with col3:
-        if st.button("🌐 Reefer Rates & GA Capacity", key="chip_market", use_container_width=True):
+        if st.button("🌐 Reefer Spot Rates", key="chip_market", use_container_width=True):
             clicked_query = "What are current refrigerated spot freight rates from Atlanta to Chicago, and do we have active refrigerated carriers in Georgia in our database?"
 else:
     clicked_query = None
@@ -395,7 +394,7 @@ if user_query:
                                             <span class="tool-badge">{t_meta['label']}</span>
                                             <span class="tool-name">{t_meta['icon']} {safe_name}</span>
                                         </div>
-                                        <div class="tool-output">{safe_output}</div>
+                                        <pre class="tool-output">{safe_output}</pre>
                                     </div>""", unsafe_allow_html=True)
 
                         elif node_name == "agent":
@@ -438,7 +437,7 @@ if st.session_state.messages and isinstance(st.session_state.messages[-1], AIMes
         last_msg_idx = len(st.session_state.messages) - 1
         if st.session_state.voted_message_index != last_msg_idx:
             st.caption("Was this response helpful?")
-            fb_col1, fb_col2, fb_col3 = st.columns([1, 1, 10])
+            fb_col1, fb_col2, fb_col3 = st.columns([2, 2, 8])
             with fb_col1:
                 if st.button("👍 Yes", key="thumbs_up", use_container_width=True):
                     save_feedback(last_query, last_response, "up")

@@ -177,17 +177,24 @@ def retrieve_carriers_semantic(query, k=config.SEMANTIC_RETRIEVAL_K):
             results = collection.query(
                 query_embeddings=[query_vector],
                 n_results=n_results,
-                include=["documents", "metadatas"]
+                include=["documents", "metadatas", "embeddings"]
             )
             if results and results["documents"] and results["documents"][0]:
-                for doc, meta in zip(results["documents"][0], results["metadatas"][0]):
+                embs_outer = results.get("embeddings")
+                doc_embs = (
+                    embs_outer[0]
+                    if embs_outer is not None and len(embs_outer) > 0
+                    else [None] * len(results["documents"][0])
+                )
+                for doc, meta, emb in zip(results["documents"][0], results["metadatas"][0], doc_embs):
                     dense_cands.append({
                         "dot_number": str(meta["dot_number"]),
                         "carrier_name": meta.get("carrier_name", ""),
                         "hq_state": meta.get("hq_state", ""),
                         "safety_rating": meta.get("safety_rating", ""),
                         "document": doc,
-                        "metadata": meta
+                        "metadata": meta,
+                        "embedding": emb,
                     })
 
         # 3. Reciprocal Rank Fusion
@@ -201,10 +208,11 @@ def retrieve_carriers_semantic(query, k=config.SEMANTIC_RETRIEVAL_K):
 
         docs = [c["document"] for c in fused_cands]
         metadatas = [c["metadata"] for c in fused_cands]
+        doc_embeddings = [c.get("embedding") for c in fused_cands]
 
         # 4. Cross-Encoder re-ranking
         ranked_results = rerank_documents(
-            query, docs, metadatas, top_k=k, query_embedding=query_vector
+            query, docs, metadatas, top_k=k, doc_embeddings=doc_embeddings, query_embedding=query_vector
         )
 
         logger.info(f"Hybrid retrieval complete: {len(ranked_results)} results returned for query='{query[:60]}'")

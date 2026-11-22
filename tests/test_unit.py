@@ -414,3 +414,28 @@ class TestFeedbackUtils:
         lines = fb_file.read_text(encoding="utf-8").strip().splitlines()
         assert len(lines) == 2
         assert all(line.startswith("{") for line in lines)
+
+
+class TestRerankerEmbeddingReuse:
+    def test_rerank_cosine_reuses_precomputed_embeddings_for_partial_pool(self):
+        import numpy as np
+
+        from rag.reranker import rerank_documents
+
+        mock_embed = MagicMock()
+        mock_embed.encode.return_value = np.array([[0.0, 1.0]], dtype=np.float32)
+
+        with patch("rag.reranker.get_embed_model", return_value=mock_embed):
+            ranked = rerank_documents(
+                query="cold chain",
+                documents=["precomputed doc", "bm25-only doc"],
+                metadatas=[{"id": 1}, {"id": 2}],
+                top_k=2,
+                doc_embeddings=[np.array([1.0, 0.0], dtype=np.float32), None],
+                query_embedding=np.array([1.0, 0.0], dtype=np.float32),
+                force_cosine=True,
+            )
+
+        mock_embed.encode.assert_called_once_with(["bm25-only doc"], convert_to_numpy=True)
+        assert ranked[0]["document"] == "precomputed doc"
+        assert ranked[0]["score"] > ranked[1]["score"]

@@ -111,7 +111,16 @@ def rerank_documents(query, documents, metadatas=None, top_k=5, doc_embeddings=N
         if doc_embeddings is None:
             doc_vectors = embed_model.encode(documents, convert_to_numpy=True)
         else:
-            doc_vectors = np.array(doc_embeddings)
+            missing_indices = [i for i, emb in enumerate(doc_embeddings) if emb is None]
+            if missing_indices:
+                missing_docs = [documents[i] for i in missing_indices]
+                encoded_missing = embed_model.encode(missing_docs, convert_to_numpy=True)
+                resolved = list(doc_embeddings)
+                for idx, vec in zip(missing_indices, encoded_missing):
+                    resolved[idx] = vec
+                doc_vectors = np.asarray(resolved, dtype=np.float32)
+            else:
+                doc_vectors = np.asarray(doc_embeddings, dtype=np.float32)
 
         # Vectorized CPU cosine similarity via NumPy (single matrix product, zero GPU overhead)
         q_norm = np.linalg.norm(query_vector)

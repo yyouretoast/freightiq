@@ -198,11 +198,11 @@ Evaluated against 500 commercial carrier profiles using 60 test queries in `test
 
 | Retrieval Strategy | Hit@1 | Hit@3 | Hit@5 | MRR | Latency |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **SQLite Exact Query** | **1.000** | **1.000** | **1.000** | **1.000** | **4.38 ms** |
-| **ChromaDB Base Vector** | 0.317 | 0.567 | 0.683 | 0.445 | 16.01 ms |
-| **FTS5 Lexical Search (BM25)** | 0.467 | 0.583 | 0.667 | 0.535 | **9.89 ms** |
-| **Reranked Search (Cosine Fallback)** | 0.317 | 0.567 | 0.700 | 0.449 | 505.57 ms |
-| **Reranked Hybrid (Cross-Encoder + RRF)** | **0.717** | **0.833** | **0.883** | **0.781** | **540.10 ms** |
+| **SQLite Exact Query** | **1.000** | **1.000** | **1.000** | **1.000** | **3.65 ms** |
+| **ChromaDB Base Vector** | 0.317 | 0.567 | 0.683 | 0.445 | 17.06 ms |
+| **FTS5 Lexical Search (BM25)** | 0.467 | 0.583 | 0.667 | 0.535 | **6.70 ms** |
+| **Reranked Search (Cosine Fallback)** | 0.317 | 0.567 | 0.700 | 0.449 | 302.16 ms |
+| **Reranked Hybrid (Cross-Encoder + RRF)** | **0.717** | **0.833** | **0.883** | **0.781** | **501.06 ms** |
 
 > *Latency column: per-query mean measured by `tests/evaluate_retrieval.py` on a local CPU workstation (warm singletons, 60 queries), exported in `data/benchmark_results.json`. Figures are hardware-dependent — re-run the benchmark to regenerate for your environment.*
 
@@ -229,15 +229,15 @@ Evaluated against 500 commercial carrier profiles using 60 test queries in `test
 </details>
 
 ### Key Findings
-1. **Lexical Retrieval Impact:** FTS5 BM25 retrieves exact domain tokens at a fraction of neural-pipeline cost (~10 ms vs ~540 ms measured end-to-end), outperforming dense vector search on structured constraint terms.
+1. **Lexical Retrieval Impact:** FTS5 BM25 retrieves exact domain tokens at a fraction of neural-pipeline cost (~6.7 ms vs ~501 ms measured end-to-end), outperforming dense vector search on structured constraint terms.
 2. **Consensus Ranking:** RRF ($k=60$) successfully balances lexical keyword recall with dense semantic breadth.
 3. **Cross-Encoder Re-Ranking Impact:** Cross-encoder re-ranking increases **Overall Hit@1 from 0.317 to 0.717 (+126.2%)** and **MRR from 0.445 to 0.781 (+75.5%)** across the 60 benchmark queries.
-4. **Pareto Trade-Off Justification:** As shown in Figure 2, deterministic relational queries are resolved in ~4.4 ms (measured) with 1.000 MRR via SQLite, preventing unnecessary invocation of the ~540 ms neural cross-encoder pipeline.
+4. **Pareto Trade-Off Justification:** As shown in Figure 2, deterministic relational queries are resolved in ~3.7 ms (measured) with 1.000 MRR via SQLite, preventing unnecessary invocation of the ~501 ms neural cross-encoder pipeline.
 
 ---
 
 ## Engineering Trade-offs & Limitations
-- **Cross-Encoder Compute Latency (~540 ms measured via ONNX Runtime)**: Cross-encoder scoring over the top-15 candidate pool (`fastembed` / ONNX Runtime) measured ~540 ms mean per query on a local CPU workstation (down from ~723 ms under PyTorch, vs ~4.4 ms SQLite, ~9.9 ms FTS5 BM25, ~16.0 ms dense vector; see `data/benchmark_results.json`). Hardware-dependent: interactive single-query usage remains within conversational thresholds; batch retrieval requires GPU acceleration or earlier candidate pruning.
+- **Cross-Encoder Compute Latency (~501 ms measured via ONNX Runtime)**: Cross-encoder scoring over the top-15 candidate pool (`fastembed` / ONNX Runtime) measured ~501 ms mean per query on a local CPU workstation (down from ~723 ms under PyTorch, vs ~3.7 ms SQLite, ~6.7 ms FTS5 BM25, ~17.1 ms dense vector; see `data/benchmark_results.json`). Hardware-dependent: interactive single-query usage remains within conversational thresholds; batch retrieval requires GPU acceleration or earlier candidate pruning.
 - **Multi-Constraint Semantic Falloff (0.600 Hit@1)**: When queries combine discrete attributes with free-form requirements (e.g., *"California flatbed carriers specializing in semiconductors"*), unranked dense and lexical search drop to 0.150 Hit@1, while the cross-encoder reaches 0.600 Hit@1 (0.800 Hit@5). Discrete constraints are routed to SQLite to avoid semantic approximation on structured terms (Figure 3).
 - **Single-Vendor Sibling Failover**: Intra-provider failover switches between `qwen/qwen3.8-27b` and `openai/gpt-oss-120b` on Groq with an automated 5-minute recovery cooldown. This mitigates per-model rate limits and transient 503s, but account-level quota exhaustion affects both siblings. Production deployments can configure fallback providers (OpenAI or local Ollama).
 - **Single-Turn Tool Binding (`parallel_tool_calls=False`)**: To prevent duplicate tool executions and fit within the 950-token output budget (Groq OTPM safety cap), models are configured with `parallel_tool_calls=False`. For multi-part queries, the agent executes the primary tool first and handles follow-up requests in subsequent turns.

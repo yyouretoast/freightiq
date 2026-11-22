@@ -7,6 +7,9 @@ html, body, [class*="css"] {
 .stApp {
     background: radial-gradient(ellipse at top left, #0d1b2a 0%, #0a0f1e 50%, #070b14 100%);
 }
+header[data-testid="stHeader"] {
+    background: transparent !important;
+}
 
 .fiq-header {
     display: flex;
@@ -136,14 +139,20 @@ html, body, [class*="css"] {
     font-weight: 700;
 }
 .tool-output {
-    color: rgba(255,255,255,0.55);
+    color: rgba(255,255,255,0.62);
     font-size: 0.74rem;
     line-height: 1.5;
     white-space: pre-wrap;
-    margin-top: 4px;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    margin: 4px 0 0 0;
+    padding: 0;
+    background: transparent;
+    border: none;
     font-family: 'Space Mono', monospace;
     max-height: 180px;
     overflow-y: auto;
+    overflow-x: hidden;
 }
 
 .fiq-telemetry {
