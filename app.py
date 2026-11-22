@@ -129,6 +129,22 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
+def _render_tool_card_html(
+    card_class: str, badge_label: str, tool_icon: str, tool_name: str, escaped_output: str
+) -> str:
+    """Render a tool card as a single-line HTML block so blank lines never break CommonMark."""
+    single_line_output = escaped_output.replace("\r\n", "\n").replace("\n", "&#10;")
+    return (
+        f'<div class="tool-card {card_class}">'
+        f'<div class="tool-card-header">'
+        f'<span class="tool-badge">{badge_label}</span>'
+        f'<span class="tool-name">{tool_icon} {tool_name}</span>'
+        f"</div>"
+        f'<pre class="tool-output">{single_line_output}</pre>'
+        f"</div>"
+    )
+
+
 TOOL_META = {
     "carrier_sql_query": {
         "label": "SQL DATABASE",
@@ -284,14 +300,10 @@ for idx, message in enumerate(st.session_state.messages):
                 card_class = tool_call.get("class", t_meta["class"])
                 badge_label = tool_call.get("label", t_meta["label"])
                 tool_icon = tool_call.get("icon", t_meta["icon"])
-                st.markdown(f"""
-                <div class="tool-card {card_class}">
-                    <div class="tool-card-header">
-                        <span class="tool-badge">{badge_label}</span>
-                        <span class="tool-name">{tool_icon} {t_name}</span>
-                    </div>
-                    <pre class="tool-output">{tool_call["output"]}</pre>
-                </div>""", unsafe_allow_html=True)
+                st.markdown(
+                    _render_tool_card_html(card_class, badge_label, tool_icon, t_name, tool_call["output"]),
+                    unsafe_allow_html=True,
+                )
             st.write(format_message_content(message.content))
 
 # Render Query Suggestion Chips only on landing (empty chat history)
@@ -303,7 +315,7 @@ if not st.session_state.messages:
         if st.button("🚛 FL Produce + Class", key="chip_fl", use_container_width=True):
             clicked_query = "Find a carrier located in Florida (FL) that handles fresh produce. What are their DOT and MC numbers, and how many years have they been operating? Also, what is the freight class for a 220 lbs crate of fresh produce measuring 36x36x36 inches?"
     with col2:
-        if st.button("🛡️ Check USDOT Safety", key="chip_fmcsa", use_container_width=True):
+        if st.button("🛡️ Verify USDOT", key="chip_fmcsa", use_container_width=True):
             clicked_query = "Verify the FMCSA operating authority, active insurance, and safety rating for USDOT 2942444."
     with col3:
         if st.button("🌐 Reefer Spot Rates", key="chip_market", use_container_width=True):
@@ -388,14 +400,16 @@ if user_query:
                                 })
 
                                 with step_container:
-                                    st.markdown(f"""
-                                    <div class="tool-card {t_meta['class']}">
-                                        <div class="tool-card-header">
-                                            <span class="tool-badge">{t_meta['label']}</span>
-                                            <span class="tool-name">{t_meta['icon']} {safe_name}</span>
-                                        </div>
-                                        <pre class="tool-output">{safe_output}</pre>
-                                    </div>""", unsafe_allow_html=True)
+                                    st.markdown(
+                                        _render_tool_card_html(
+                                            t_meta["class"],
+                                            t_meta["label"],
+                                            t_meta["icon"],
+                                            safe_name,
+                                            safe_output,
+                                        ),
+                                        unsafe_allow_html=True,
+                                    )
 
                         elif node_name == "agent":
                             messages = node_output.get("messages", [])
