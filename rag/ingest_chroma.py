@@ -2,9 +2,9 @@ import json
 import os
 
 import chromadb
-from sentence_transformers import SentenceTransformer
 
 import config
+from rag.reranker import get_embed_model
 from rag.utils import format_carrier_document
 
 
@@ -13,7 +13,7 @@ def ingest_chroma(force=False):
     if not os.path.exists(json_path):
         raise FileNotFoundError(f"Source carriers.json not found at {json_path}. Run generate_carriers.py first.")
 
-    with open(json_path, "r") as f:
+    with open(json_path, "r", encoding="utf-8") as f:
         carriers = json.load(f)
 
     # Initialize a single client instance reused for both the idempotency check and the upsert
@@ -47,8 +47,8 @@ def ingest_chroma(force=False):
         "safety_rating": c["safety_rating"]
     } for c in carriers]
 
-    print(f"Loading SentenceTransformer model '{config.EMBEDDING_MODEL_NAME}'...")
-    model = SentenceTransformer(config.EMBEDDING_MODEL_NAME)
+    print(f"Loading ONNX embedding model '{config.EMBEDDING_MODEL_NAME}'...")
+    model = get_embed_model()
 
     print("Generating vector embeddings...")
     embeddings = model.encode(documents, show_progress_bar=True, convert_to_numpy=True).tolist()

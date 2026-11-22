@@ -154,6 +154,73 @@ def _strip_trailing_sql_clauses(where_clause: str) -> tuple[str, str]:
             i += 1
     return where_clause[:split_pos].strip(), trailing
 
+def _strip_sql_comments(sql: str) -> str:
+    """Strip SQL `--` and `/* ... */` comments outside single-quoted string literals."""
+    out = []
+    in_quotes = False
+    n = len(sql)
+    i = 0
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            if in_quotes and i + 1 < n and sql[i + 1] == "'":
+                out.append("''")
+                i += 2
+                continue
+            in_quotes = not in_quotes
+            out.append(ch)
+            i += 1
+        elif not in_quotes and sql[i:i + 2] == "--":
+            i += 2
+            while i < n and sql[i] != "\n":
+                i += 1
+            if i < n and sql[i] == "\n":
+                out.append("\n")
+                i += 1
+        elif not in_quotes and sql[i:i + 2] == "/*":
+            i += 2
+            while i < n and sql[i:i + 2] != "*/":
+                i += 1
+            i = i + 2 if i < n else n
+            out.append(" ")
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _has_top_level_or(where_clause: str) -> bool:
+    """Return True if an unparenthesized top-level OR exists outside quotes."""
+    in_quotes = False
+    paren_depth = 0
+    n = len(where_clause)
+    i = 0
+    while i < n:
+        ch = where_clause[i]
+        if ch == "'":
+            if in_quotes and i + 1 < n and where_clause[i + 1] == "'":
+                i += 2
+                continue
+            in_quotes = not in_quotes
+            i += 1
+        elif not in_quotes and ch == "(":
+            paren_depth += 1
+            i += 1
+        elif not in_quotes and ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+            i += 1
+        elif not in_quotes and paren_depth == 0:
+            if (
+                re.match(r"^OR\b", where_clause[i:], re.IGNORECASE)
+                and (i == 0 or not where_clause[i - 1].isalnum())
+            ):
+                return True
+            i += 1
+        else:
+            i += 1
+    return False
+
+
 @tool
 def carrier_sql_query(query: str) -> str:
     """
@@ -183,9 +250,8 @@ def carrier_sql_query(query: str) -> str:
     - SELECT * FROM carriers WHERE hq_state = 'FL' AND EXISTS (SELECT 1 FROM json_each(cargo_specializations) WHERE value = 'fresh produce')
     """
     # Security: Only allow SELECT and WITH queries, reject anything else
-    # Strip single-line and multi-line SQL comments before AST check and wrapping
-    clean = re.sub(r'/\*.*?\*/', '', query, flags=re.DOTALL)
-    clean = re.sub(r'--.*$', '', clean, flags=re.MULTILINE).strip().rstrip(";").strip()
+    # Strip single-line and multi-line SQL comments (outside quotes) before AST check and wrapping
+    clean = _strip_sql_comments(query).strip().rstrip(";").strip()
     upper_clean = clean.upper()
     if not upper_clean.startswith(("SELECT", "WITH")):
         return "Error: Only SELECT queries are permitted on the carriers database."
@@ -201,32 +267,33 @@ def carrier_sql_query(query: str) -> str:
         if w_start >= 0:
             where_clause = clean[w_end:].strip()
             where_conditions, trailing = _strip_trailing_sql_clauses(where_clause)
-            and_parts = _split_sql_and_conditions(where_conditions)
-            
-            # Safety and compliance constraints must NEVER be dropped during zero-row relaxation
-            is_protected_cond = lambda p: bool(re.search(
-                r'\b(safety_rating|hazardous\s+materials|hazmat|class\s+[389]|spill\s+kits)\b', 
-                p, re.IGNORECASE
-            ))
-            relaxable_indices = [i for i, p in enumerate(and_parts) if not is_protected_cond(p)]
+            if not _has_top_level_or(where_conditions):
+                and_parts = _split_sql_and_conditions(where_conditions)
 
-            if len(relaxable_indices) >= 1 and len(and_parts) > 1:
-                # Drop the last non-compliance condition while strictly preserving safety/hazmat constraints
-                drop_idx = relaxable_indices[-1]
-                dropped_part = and_parts[drop_idx]
-                kept_parts = [p for i, p in enumerate(and_parts) if i != drop_idx]
-                relaxed_where = " AND ".join(kept_parts)
-                prefix = clean[:w_start].strip()
-                suffix = f" {trailing}" if trailing else ""
-                relaxed_sql = f"{prefix} WHERE {relaxed_where}{suffix}"
-                relaxed_wrapped = f"SELECT * FROM ({relaxed_sql}) AS _bounded_carriers LIMIT 5"
-                relaxed_res = query_carriers_sql(relaxed_wrapped)
-                if relaxed_res and not relaxed_res.startswith("No matching") and not relaxed_res.startswith("SQLite Error"):
-                    return (
-                        "Notice: 0 carriers matched all strict query constraints.\n"
-                        f"Relaxed partial search (omitting non-compliance constraint '{dropped_part.strip()}'):\n\n{relaxed_res}\n\n"
-                        "Note: These relaxed results do not satisfy the omitted constraint. You may also invoke carrier_semantic_search for broader similarity."
-                    )
+                # Safety and compliance constraints must NEVER be dropped during zero-row relaxation
+                is_protected_cond = lambda p: bool(re.search(
+                    r'\b(safety_rating|hazardous\s+materials|hazmat|class\s+[389]|spill\s+kits)\b',
+                    p, re.IGNORECASE
+                ))
+                relaxable_indices = [i for i, p in enumerate(and_parts) if not is_protected_cond(p)]
+
+                if len(relaxable_indices) >= 1 and len(and_parts) > 1:
+                    # Drop the last non-compliance condition while strictly preserving safety/hazmat constraints
+                    drop_idx = relaxable_indices[-1]
+                    dropped_part = and_parts[drop_idx]
+                    kept_parts = [p for i, p in enumerate(and_parts) if i != drop_idx]
+                    relaxed_where = " AND ".join(kept_parts)
+                    prefix = clean[:w_start].strip()
+                    suffix = f" {trailing}" if trailing else ""
+                    relaxed_sql = f"{prefix} WHERE {relaxed_where}{suffix}"
+                    relaxed_wrapped = f"SELECT * FROM ({relaxed_sql}) AS _bounded_carriers LIMIT 5"
+                    relaxed_res = query_carriers_sql(relaxed_wrapped)
+                    if relaxed_res and not relaxed_res.startswith("No matching") and not relaxed_res.startswith("SQLite Error"):
+                        return (
+                            "Notice: 0 carriers matched all strict query constraints.\n"
+                            f"Relaxed partial search (omitting non-compliance constraint '{dropped_part.strip()}'):\n\n{relaxed_res}\n\n"
+                            "Note: These relaxed results do not satisfy the omitted constraint. You may also invoke carrier_semantic_search for broader similarity."
+                        )
         return (
             "No matching records found in the SQL database. 0 rows returned."
         )
@@ -427,7 +494,8 @@ def check_fmcsa_authority(dot_number: str) -> str:
                         f"FreightIQ Verification: {verif_status}{name_discrepancy}"
                     )
         except Exception as e:
-            logger.debug(f"Live FMCSA request fallback: {e}")
+            safe_err = str(e).replace(fmcsa_key, "[REDACTED]") if fmcsa_key else str(e)
+            logger.debug(f"Live FMCSA request fallback: {safe_err}")
 
     # 3. Fallback to local verified database record
     if local_row:

@@ -14,7 +14,7 @@ def setup_sqlite(force=False):
         
     print("Setting up SQLite database...")
     
-    with open(json_path, "r") as f:
+    with open(json_path, "r", encoding="utf-8") as f:
         carriers = json.load(f)
     target_count = len(carriers)
 

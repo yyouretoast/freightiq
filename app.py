@@ -4,6 +4,7 @@ load_dotenv()
 
 import logging
 import os
+import time
 from html import escape
 
 import streamlit as st
@@ -23,14 +24,18 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 class StreamlitTokenCallbackHandler(BaseCallbackHandler):
-    def __init__(self, placeholder, initial_text=""):
+    def __init__(self, placeholder, initial_text="", flush_interval: float = 0.04):
         self.placeholder = placeholder
         self.tokens = [initial_text] if initial_text else []
+        self._flush_interval = flush_interval
+        self._last_flush = 0.0
         if initial_text:
             self.placeholder.write(initial_text)
+            self._last_flush = time.monotonic()
 
     def on_llm_start(self, serialized, prompts, **kwargs) -> None:
         self.tokens = []
+        self._last_flush = 0.0
 
     def on_llm_new_token(self, token: str, **kwargs) -> None:
         try:
@@ -45,7 +50,14 @@ class StreamlitTokenCallbackHandler(BaseCallbackHandler):
             logger.debug(f"Error checking tool call chunk: {e}")
         
         self.tokens.append(token)
-        self.placeholder.write("".join(self.tokens))
+        now = time.monotonic()
+        if now - self._last_flush >= self._flush_interval:
+            self.placeholder.write("".join(self.tokens))
+            self._last_flush = now
+
+    def on_llm_end(self, response, **kwargs) -> None:
+        if self.tokens:
+            self.placeholder.write("".join(self.tokens))
 
 @st.cache_resource
 def get_graph():
@@ -329,7 +341,6 @@ if user_query:
 
             # Instantiate streaming callback handler
             stream_handler = StreamlitTokenCallbackHandler(response_container)
-            accumulated_responses = []
             final_answer = ""
 
             session_provider = st.session_state.get("session_provider", "groq")
@@ -340,7 +351,6 @@ if user_query:
                     "provider": session_provider,
                     "model": st.session_state.get("session_model", config.AGENT_MODEL),
                     "api_key": st.session_state.get(f"custom_key_{session_provider}") or None,
-                    "session_state": st.session_state
                 }
             }
 

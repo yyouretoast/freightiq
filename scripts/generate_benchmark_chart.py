@@ -55,8 +55,8 @@ def generate_figure_1_retrieval_benchmark():
     fig.patch.set_facecolor("#ffffff")
     ax.set_facecolor("#ffffff")
 
-    c_h1 = "#2563eb"   # Royal Blue
-    c_h3 = "#3b82f6"   # Sky Blue
+    c_h1 = "#1d4ed8"   # Deep Cobalt Blue
+    c_h3 = "#38bdf8"   # Bright Sky Blue (distinct luminance from Hit@1)
     c_h5 = "#7c3aed"   # Purple
     c_mrr = "#0d9488"  # Teal
 
@@ -143,8 +143,8 @@ def generate_figure_2_latency_tradeoff():
 
     data = [
         {"name": "SQLite Exact (Relational)", "latency": _lat("SQLite Exact Query", 0.31), "mrr": sqlite_mrr, "h1": sqlite_h1, "color": "#2563eb", "marker": "s", "offset": (16, 6), "ha": "left"},
-        {"name": "SQLite FTS5 (BM25)", "latency": _lat("FTS5 Lexical Search (BM25)", 0.22), "mrr": fts5_mrr, "h1": fts5_h1, "color": "#0284c7", "marker": "o", "offset": (16, -16), "ha": "left"},
-        {"name": "ChromaDB Base Vector", "latency": _lat("ChromaDB Base Vector", 270.60), "mrr": dense_mrr, "h1": dense_h1, "color": "#64748b", "marker": "^", "offset": (-14, -22), "ha": "right"},
+        {"name": "SQLite FTS5 (BM25)", "latency": _lat("FTS5 Lexical Search (BM25)", 0.22), "mrr": fts5_mrr, "h1": fts5_h1, "color": "#0284c7", "marker": "o", "offset": (16, -12), "ha": "left"},
+        {"name": "ChromaDB Base Vector", "latency": _lat("ChromaDB Base Vector", 270.60), "mrr": dense_mrr, "h1": dense_h1, "color": "#64748b", "marker": "^", "offset": (-14, -16), "ha": "right"},
         {"name": "Reranked (Cosine Fallback)", "latency": _lat("Reranked Search (Cosine)", 271.00), "mrr": cosine_mrr, "h1": cosine_h1, "color": "#d97706", "marker": "d", "offset": (16, -14), "ha": "left"},
         {"name": "Reranked Hybrid (Cross-Encoder)", "latency": _lat("Reranked Hybrid (Cross-Encoder)", 499.37), "mrr": cross_mrr, "h1": cross_h1, "color": "#7c3aed", "marker": "*", "offset": (16, 6), "ha": "left"}
     ]
@@ -154,12 +154,21 @@ def generate_figure_2_latency_tradeoff():
     fig.patch.set_facecolor("#ffffff")
     ax.set_facecolor("#ffffff")
 
-    # Pareto frontier: connect the two fastest strategies (the deterministic tier).
-    # With measured latencies these are derived from the benchmark export, not assumed.
-    fastest_pair = sorted(data, key=lambda d: d["latency"])[:2]
-    ax.plot([fastest_pair[0]["latency"], fastest_pair[1]["latency"]],
-            [fastest_pair[0]["mrr"], fastest_pair[1]["mrr"]],
-            linestyle="-", color="#2563eb", linewidth=2.0, alpha=0.8, zorder=3, label="Deterministic Pareto Frontier")
+    # Pareto frontier across the statistical/semantic retrieval tier (excluding
+    # SQLite Exact, which only applies to structured filters and dominates FTS5).
+    stat_tier = [d for d in data if "SQLite Exact" not in d["name"]]
+    stat_sorted = sorted(stat_tier, key=lambda d: d["latency"])
+    pareto_pts = []
+    best_mrr = -1.0
+    for pt in stat_sorted:
+        if pt["mrr"] > best_mrr:
+            pareto_pts.append(pt)
+            best_mrr = pt["mrr"]
+    if len(pareto_pts) >= 2:
+        ax.plot([p["latency"] for p in pareto_pts],
+                [p["mrr"] for p in pareto_pts],
+                linestyle="--", color="#7c3aed", linewidth=1.8, alpha=0.75, zorder=3,
+                label="Statistical Retrieval Pareto Frontier")
 
     for item in data:
         size = 240 if item["marker"] == "*" else 160
@@ -176,6 +185,7 @@ def generate_figure_2_latency_tradeoff():
             fontweight="600",
             color="#0f172a",
             ha=item.get("ha", "left"),
+            multialignment="left",
             bbox={"boxstyle": "round,pad=0.3", "facecolor": "#ffffff", "edgecolor": item["color"], "alpha": 0.95, "linewidth": 1.0},
             arrowprops={"arrowstyle": "->", "color": item["color"], "lw": 0.9, "alpha": 0.8}
         )
@@ -361,17 +371,23 @@ def generate_figure_4_trajectory_matrix():
     fig.patch.set_facecolor("#ffffff")
     ax.set_facecolor("#ffffff")
 
-    ax.imshow(matrix, cmap="Blues", vmin=0, vmax=6, aspect="auto")
+    # Shade cells by row-normalized percentage (0-100%) so n=1 and n=5 rows with 100%
+    # accuracy have consistent visual weight rather than fading small-n categories.
+    pct_matrix = np.zeros_like(matrix, dtype=float)
+    for i in range(len(labels_in)):
+        row_total = max(row_counts[type_order[i]], 1)
+        pct_matrix[i, :] = (matrix[i, :] / row_total) * 100.0
+
+    ax.imshow(pct_matrix, cmap="Blues", vmin=0, vmax=120, aspect="auto")
 
     # Annotate numbers in cells with per-row share, suppressing zeros for readability
     for i in range(len(labels_in)):
         for j in range(len(labels_out)):
             val = matrix[i, j]
             if val > 0:
-                row_total = max(row_counts[type_order[i]], 1)
-                pct = val / row_total * 100
+                pct = pct_matrix[i, j]
                 ax.text(j, i, f"{val}\n({pct:.0f}%)", ha="center", va="center",
-                        fontsize=9.5, fontweight="700", color="#ffffff" if val >= 3 else "#0f172a")
+                        fontsize=9.5, fontweight="700", color="#ffffff" if pct >= 55 else "#0f172a")
 
     ax.set_xticks(np.arange(len(labels_out)))
     ax.set_yticks(np.arange(len(labels_in)))

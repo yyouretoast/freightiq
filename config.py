@@ -19,8 +19,8 @@ FEEDBACK_PATH = os.path.join(DATA_DIR, "feedback.json")
 CHROMA_COLLECTION_NAME = "freight_carriers"
 
 # Model Configuration
-EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
-CROSS_ENCODER_MODEL_NAME = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+EMBEDDING_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+CROSS_ENCODER_MODEL_NAME = "Xenova/ms-marco-MiniLM-L-6-v2"
 
 # LLM & Search Configuration (centralized env var reads)
 DEFAULT_AGENT_MODEL = "qwen/qwen3.8-27b"  # single source of truth for the default Groq model

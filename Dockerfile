@@ -13,7 +13,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 
 # Populate the demonstration registry (idempotent: skipped if carriers.db already present)
-RUN python scripts/seed_db.py || true
+RUN python scripts/seed_db.py
+
+RUN mkdir -p /tmp/hf_home && useradd -m appuser && chown -R appuser:appuser /app /tmp/hf_home
+USER appuser
 
 EXPOSE 7860
 

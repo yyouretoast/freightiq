@@ -2,7 +2,6 @@ import logging
 import threading
 
 import numpy as np
-from sentence_transformers import CrossEncoder, SentenceTransformer
 
 import config
 
@@ -16,28 +15,63 @@ _CROSS_ENCODER_FAILED = False
 _embed_lock = threading.Lock()
 _cross_encoder_lock = threading.Lock()
 
+
+class _FastEmbedWrapper:
+    """ONNX Runtime TextEmbedding wrapper exposing SentenceTransformer.encode()."""
+
+    def __init__(self, model_name: str):
+        from fastembed import TextEmbedding
+
+        self._model = TextEmbedding(model_name=model_name)
+
+    def encode(self, sentences, convert_to_numpy: bool = True, show_progress_bar: bool = False):
+        if isinstance(sentences, str):
+            vec = next(self._model.embed([sentences]))
+            return np.asarray(vec, dtype=np.float32)
+        if not sentences:
+            return np.empty((0, 0), dtype=np.float32)
+        vecs = list(self._model.embed(list(sentences)))
+        return np.asarray(vecs, dtype=np.float32)
+
+
+class _FastCrossEncoderWrapper:
+    """ONNX Runtime TextCrossEncoder wrapper exposing CrossEncoder.predict()."""
+
+    def __init__(self, model_name: str):
+        from fastembed.rerank.cross_encoder import TextCrossEncoder
+
+        self._model = TextCrossEncoder(model_name=model_name)
+
+    def predict(self, pairs):
+        if not pairs:
+            return np.array([], dtype=np.float32)
+        query = pairs[0][0]
+        docs = [p[1] for p in pairs]
+        return np.asarray(list(self._model.rerank(query, docs)), dtype=np.float32)
+
+
 def get_embed_model():
     global _EMBED_MODEL
     if _EMBED_MODEL is None:
         with _embed_lock:
             if _EMBED_MODEL is None:
-                logger.info(f"Loading SentenceTransformer model: {config.EMBEDDING_MODEL_NAME}")
-                _EMBED_MODEL = SentenceTransformer(config.EMBEDDING_MODEL_NAME)
+                logger.info(f"Loading ONNX embedding model: {config.EMBEDDING_MODEL_NAME}")
+                _EMBED_MODEL = _FastEmbedWrapper(config.EMBEDDING_MODEL_NAME)
     return _EMBED_MODEL
 
 def get_cross_encoder():
     """
     Cached singleton for the cross-encoder reranker.
-    Uses cross-encoder/ms-marco-MiniLM-L-6-v2 by default.
+    Uses Xenova/ms-marco-MiniLM-L-6-v2 via ONNX Runtime by default.
     """
     global _CROSS_ENCODER, _CROSS_ENCODER_FAILED
     if _CROSS_ENCODER is None and not _CROSS_ENCODER_FAILED:
         with _cross_encoder_lock:
             if _CROSS_ENCODER is None and not _CROSS_ENCODER_FAILED:
-                model_name = getattr(config, "CROSS_ENCODER_MODEL_NAME", "cross-encoder/ms-marco-MiniLM-L-6-v2")
+                model_name = getattr(config, "CROSS_ENCODER_MODEL_NAME", "Xenova/ms-marco-MiniLM-L-6-v2")
                 try:
-                    logger.info(f"Loading CrossEncoder model: {model_name}")
-                    _CROSS_ENCODER = CrossEncoder(model_name)
+                    logger.info(f"Loading ONNX CrossEncoder model: {model_name}")
+                    _CROSS_ENCODER = _FastCrossEncoderWrapper(model_name)
                 except Exception as e:
                     logger.error(f"Failed to load CrossEncoder ({e}). Will fall back to cosine similarity.")
                     _CROSS_ENCODER = None

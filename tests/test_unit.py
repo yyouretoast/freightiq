@@ -1,29 +1,42 @@
 """Fast, offline unit tests for FreightIQ guardrails, SQL parsing, and retrieval helpers."""
 
+import json
 import sys
 from unittest.mock import MagicMock, patch
+
+import pytest
+from groq import RateLimitError
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 try:
     import ddgs  # noqa: F401
 except ImportError:
     sys.modules.setdefault("ddgs", MagicMock())
 
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-
+import agent.nodes as agent_nodes
 import config
+from agent.models import create_model_instance, resolve_api_key
 from agent.nodes import (
+    _DualFailoverExhaustedError,
+    _invoke_with_retry,
     _prepare_context_messages,
+    _session_cache,
     agent_node,
+    get_active_models,
     get_windowed_messages,
+    reset_active_models,
 )
 from agent.tools import (
     _find_top_level_where,
     _split_sql_and_conditions,
+    _strip_sql_comments,
     _strip_trailing_sql_clauses,
     carrier_sql_query,
+    check_fmcsa_authority,
     freight_class_calculator,
 )
 from rag.retriever import reciprocal_rank_fusion, sanitize_fts5_query
+from rag.utils import load_feedback, save_feedback
 
 
 class TestSQLParsingAndGuardrails:
@@ -246,3 +259,158 @@ class TestRetrievalHelpers:
         dots = [item["dot_number"] for item in fused]
         assert dots[0] == "200"
         assert set(dots) == {"100", "200", "300"}
+
+
+class TestSQLCommentsAndOrGuard:
+    def test_strip_sql_comments_preserves_quoted_literals(self):
+        sql = (
+            "-- leading comment\n"
+            "SELECT * FROM carriers /* inline */ "
+            "WHERE notes = 'keep -- dashes and /* stars */' -- trailing"
+        )
+        cleaned = _strip_sql_comments(sql)
+        assert "'keep -- dashes and /* stars */'" in cleaned
+        assert "leading comment" not in cleaned
+        assert "inline" not in cleaned
+        assert "trailing" not in cleaned
+
+    @patch("agent.tools.query_carriers_sql", return_value="No matching records found in the SQL database.")
+    def test_zero_row_relaxation_skips_top_level_or(self, mock_sql):
+        query = (
+            "SELECT * FROM carriers WHERE hq_state = 'ZZ' "
+            "OR hq_state = 'YY' AND safety_rating = 'satisfactory'"
+        )
+        res = carrier_sql_query.invoke({"query": query})
+        assert "0 rows returned" in res
+        assert mock_sql.call_count == 1
+
+
+class TestSessionCacheAndFailover:
+    def test_session_cache_hashes_keys_and_enforces_maxsize_and_ttl(self, monkeypatch):
+        reset_active_models()
+        monkeypatch.setattr(agent_nodes, "SESSION_CACHE_MAXSIZE", 2)
+        monkeypatch.setattr(agent_nodes, "SESSION_CACHE_TTL_SECONDS", 10.0)
+
+        now = [1000.0]
+        monkeypatch.setattr(agent_nodes.time, "time", lambda: now[0])
+
+        with patch("agent.nodes.create_model_instance", side_effect=lambda **kw: (MagicMock(), MagicMock())) as mock_create:
+            get_active_models({"provider": "groq", "model": "m1", "api_key": "secret-key-1"})
+            assert all("secret-key-1" not in str(k) for k in _session_cache)
+
+            # Cache hit within TTL
+            get_active_models({"provider": "groq", "model": "m1", "api_key": "secret-key-1"})
+            assert mock_create.call_count == 1
+
+            # Exceed maxsize=2 -> oldest evicted
+            get_active_models({"provider": "groq", "model": "m2", "api_key": "secret-key-2"})
+            get_active_models({"provider": "groq", "model": "m3", "api_key": "secret-key-3"})
+            assert len(_session_cache) == 2
+
+            # Advance time past TTL -> expired entry evicted and recreated
+            now[0] = 1020.0
+            get_active_models({"provider": "groq", "model": "m3", "api_key": "secret-key-3"})
+            assert mock_create.call_count == 4
+
+        reset_active_models()
+
+    def test_dual_failover_429_fails_fast_without_retry_loop(self):
+        reset_active_models()
+        rate_err = RateLimitError(
+            message="rate limited",
+            response=MagicMock(status_code=429, headers={}),
+            body=None,
+        )
+        primary_llm = MagicMock()
+        primary_llm.invoke.side_effect = rate_err
+        sibling_llm = MagicMock()
+        sibling_llm.invoke.side_effect = rate_err
+
+        with (
+            patch("agent.nodes.get_active_models", return_value=(primary_llm, primary_llm)),
+            patch("agent.nodes.switch_to_sibling", return_value=(sibling_llm, sibling_llm)),
+            pytest.raises(_DualFailoverExhaustedError),
+        ):
+            _invoke_with_retry(False, [HumanMessage(content="hi")])
+
+        assert primary_llm.invoke.call_count == 1
+        assert sibling_llm.invoke.call_count == 1
+
+
+class TestModelFactory:
+    def test_resolve_api_key_prefers_user_key_and_handles_missing(self, monkeypatch):
+        monkeypatch.setattr(config, "GROQ_API_KEY", None)
+        monkeypatch.delenv("GROQ_API_KEY", raising=False)
+        assert resolve_api_key("groq", "  user-key  ") == "user-key"
+        assert resolve_api_key("groq", None) is None
+        assert resolve_api_key("unknown_provider", None) is None
+
+    def test_create_model_instance_rejects_missing_key_and_bad_provider(self, monkeypatch):
+        monkeypatch.setattr(config, "GROQ_API_KEY", None)
+        monkeypatch.delenv("GROQ_API_KEY", raising=False)
+        with pytest.raises(ValueError, match="GROQ_API_KEY is missing"):
+            create_model_instance(provider="groq", api_key=None)
+        with pytest.raises(ValueError, match="Unsupported LLM provider"):
+            create_model_instance(provider="invalid_provider")
+
+
+class TestFMCSAAuthorityMocked:
+    @pytest.mark.parametrize(
+        ("carrier_payload", "expected_marker"),
+        [
+            ({"legalName": "Safe Co", "statusCode": "A", "safetyRating": "Satisfactory"}, "PASS"),
+            ({"legalName": "Dead Co", "statusCode": "I", "safetyRating": "Satisfactory"}, "FAIL — DO NOT DISPATCH"),
+            ({"legalName": "Bad Co", "statusCode": "A", "safetyRating": "Unsatisfactory"}, "FAIL — DO NOT DISPATCH"),
+            ({"legalName": "Warn Co", "statusCode": "A", "safetyRating": "Conditional"}, "WARNING — Supervisory Review Required"),
+        ],
+    )
+    def test_fmcsa_live_api_status_gating(self, monkeypatch, carrier_payload, expected_marker):
+        monkeypatch.setattr(config, "FMCSA_WEB_KEY", "test-fmcsa-key")
+        body = json.dumps({"content": {"carrier": carrier_payload}}).encode("utf-8")
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = body
+        mock_resp.__enter__ = lambda s: s
+        mock_resp.__exit__ = lambda s, *a: None
+
+        with (
+            patch("agent.tools.fetch_carrier_by_dot", return_value=None),
+            patch("urllib.request.urlopen", return_value=mock_resp),
+        ):
+            out = check_fmcsa_authority.invoke({"dot_number": "1234567"})
+        assert expected_marker in out
+
+    def test_fmcsa_live_api_failure_falls_back_to_local_db(self, monkeypatch):
+        monkeypatch.setattr(config, "FMCSA_WEB_KEY", "secret-fmcsa-key")
+        local_row = {
+            "carrier_name": "Fallback Trucking",
+            "mc_number": "654321",
+            "hq_state": "OH",
+            "years_operating": 10,
+            "safety_rating": "unsatisfactory",
+        }
+        with (
+            patch("agent.tools.fetch_carrier_by_dot", return_value=local_row),
+            patch("urllib.request.urlopen", side_effect=OSError("network down")),
+        ):
+            out = check_fmcsa_authority.invoke({"dot_number": "1234567"})
+        assert "DEMONSTRATION REGISTRY FALLBACK" in out
+        assert "FAIL — DO NOT DISPATCH" in out
+
+
+class TestFeedbackUtils:
+    def test_save_and_load_feedback_migrates_legacy_json_array(self, tmp_path):
+        fb_file = tmp_path / "feedback.json"
+        legacy = [{"timestamp": "2026-01-01T00:00:00Z", "query": "q0", "response": "r0", "feedback": "up"}]
+        fb_file.write_text(json.dumps(legacy), encoding="utf-8")
+
+        save_feedback("q1", "r1", "down", filepath=str(fb_file))
+        records = load_feedback(filepath=str(fb_file))
+
+        assert len(records) == 2
+        assert records[0]["query"] == "q0"
+        assert records[1]["query"] == "q1"
+        assert records[1]["feedback"] == "down"
+        # Verify file was migrated to JSONL (each line is a standalone JSON object)
+        lines = fb_file.read_text(encoding="utf-8").strip().splitlines()
+        assert len(lines) == 2
+        assert all(line.startswith("{") for line in lines)

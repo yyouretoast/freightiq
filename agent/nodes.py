@@ -1,6 +1,8 @@
+import hashlib
 import logging
 import threading
 import time
+from collections import OrderedDict
 
 from groq import (
     APIConnectionError,
@@ -41,9 +43,16 @@ _active_llm_with_tools = None
 _last_failover_time = 0.0
 FAILOVER_COOLDOWN_SECONDS = 300.0  # 5 minutes cooldown to restore primary model
 
-# Session-scoped cache for multi-user web sessions: (provider, model, key) -> (base_llm, tool_llm)
-_session_cache = {}
+# Session-scoped cache for multi-user web sessions: (provider, model, key_hash, base_url) -> (ts, (base_llm, tool_llm))
+SESSION_CACHE_MAXSIZE = 64
+SESSION_CACHE_TTL_SECONDS = 1800.0
+_session_cache: OrderedDict[tuple, tuple[float, tuple]] = OrderedDict()
 _session_cache_lock = threading.Lock()
+
+
+def _hash_api_key(api_key: str | None) -> str | None:
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16] if api_key else None
+
 
 def _create_session_models(provider, model, api_key=None, base_url=None):
     """Create a provider/model instance pair and register it in the session cache."""
@@ -56,8 +65,12 @@ def _create_session_models(provider, model, api_key=None, base_url=None):
         max_tokens=config.MAX_OUTPUT_TOKENS,
         streaming=True
     )
+    cache_key = (provider, model, _hash_api_key(api_key), base_url)
     with _session_cache_lock:
-        _session_cache[(provider, model, api_key, base_url)] = (base_m, tool_m)
+        _session_cache[cache_key] = (time.time(), (base_m, tool_m))
+        _session_cache.move_to_end(cache_key)
+        while len(_session_cache) > SESSION_CACHE_MAXSIZE:
+            _session_cache.popitem(last=False)
     return base_m, tool_m
 
 def reset_active_models():
@@ -70,7 +83,7 @@ def reset_active_models():
         _session_cache.clear()
 
 def get_active_models(configurable: dict | None = None):
-    global _active_llm, _active_llm_with_tools
+    global _active_llm, _active_llm_with_tools, _last_failover_time
     
     # 1. If session-level configuration is passed, use session-scoped instance to prevent crosstalk
     if configurable and any(k in configurable for k in ("provider", "model", "api_key", "base_url")):
@@ -78,16 +91,19 @@ def get_active_models(configurable: dict | None = None):
         model = configurable.get("model") or config.AGENT_MODEL
         api_key = configurable.get("api_key")
         base_url = configurable.get("base_url")
-        cache_key = (provider, model, api_key, base_url)
+        cache_key = (provider, model, _hash_api_key(api_key), base_url)
         
         with _session_cache_lock:
             if cache_key in _session_cache:
-                return _session_cache[cache_key]
+                cached_ts, cached_models = _session_cache[cache_key]
+                if time.time() - cached_ts < SESSION_CACHE_TTL_SECONDS:
+                    _session_cache.move_to_end(cache_key)
+                    return cached_models
+                del _session_cache[cache_key]
         
         return _create_session_models(provider, model, api_key=api_key, base_url=base_url)
 
     # 2. Process-global default instance
-    global _active_llm, _active_llm_with_tools, _last_failover_time
     # Circuit breaker: if failover cooldown has elapsed, attempt to restore primary model
     if (_active_llm is not None and _last_failover_time > 0.0
             and time.time() - _last_failover_time > FAILOVER_COOLDOWN_SECONDS):
@@ -152,11 +168,6 @@ def switch_to_sibling(current_model_name: str = "", configurable: dict | None = 
         )
         
         configurable["model"] = alt_model
-        if "session_state" in configurable and hasattr(configurable["session_state"], "__setitem__"):
-            try:
-                configurable["session_state"]["session_model"] = alt_model
-            except Exception as sess_e:
-                logger.debug(f"Session model state update skipped: {sess_e}")
         
         return _create_session_models(
             provider,
@@ -198,7 +209,13 @@ def _is_rate_limit_or_not_found(exc):
     exc_type_name = type(exc).__name__
     return any(term in exc_type_name for term in ("RateLimit", "NotFound", "ResourceExhausted"))
 
+class _DualFailoverExhaustedError(RuntimeError):
+    """Raised when both primary and sibling models fail with rate-limit or not-found errors."""
+
+
 def _is_retryable_error(exc):
+    if isinstance(exc, _DualFailoverExhaustedError):
+        return False
     # Groq-side transient failure: the provider intermittently rejects its own
     # generated tool call ("tool call validation failed ... missing properties")
     # before any tokens stream (verified: error arrives with zero stream chunks,
@@ -237,6 +254,10 @@ def _invoke_with_retry(is_tool_bound, messages, configurable=None):
                 return target_alt.invoke(messages)
             except Exception as alt_err:
                 logger.error(f"Sibling model failover to '{alt_model}' also failed: {alt_err}")
+                if _is_rate_limit_or_not_found(alt_err):
+                    raise _DualFailoverExhaustedError(
+                        f"Both primary '{curr_model}' and sibling '{alt_model}' failed: {alt_err}"
+                    ) from alt_err
                 raise
         raise
 

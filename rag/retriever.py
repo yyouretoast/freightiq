@@ -5,8 +5,6 @@ import re
 import sqlite3
 import threading
 
-import chromadb
-
 import config
 from rag.reranker import get_embed_model, rerank_documents
 from rag.utils import format_carrier_document
@@ -34,6 +32,8 @@ def get_chroma_collection():
     if _CHROMA_COLLECTION is None:
         with _chroma_lock:
             if _CHROMA_COLLECTION is None:
+                import chromadb
+
                 client = chromadb.PersistentClient(path=config.CHROMA_PATH)
                 _CHROMA_COLLECTION = client.get_collection(name=config.CHROMA_COLLECTION_NAME)
                 logger.info(f"ChromaDB collection loaded: {_CHROMA_COLLECTION.count()} documents")

@@ -9,6 +9,7 @@ ENV/
 __pycache__/
 *.py[cod]
 *$py.class
+*.egg-info/
 
 # Data & Databases
 data/carriers.db*
@@ -29,3 +30,5 @@ Thumbs.db
 
 # Project scratch & logs
 scratch/
+comment.md
+report.json

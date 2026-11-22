@@ -25,7 +25,7 @@ jobs:
         run: |
           pip install --quiet "huggingface_hub[high-level]>=0.34,<2.0"
           python - <<'PY'
-          import os, tempfile
+          import os
           from huggingface_hub import HfApi, CommitOperationDelete
 
           REPO = "yyouretoast/freightiq"
@@ -37,12 +37,13 @@ jobs:
               folder_path=".",
               repo_id=REPO,
               repo_type="space",
+              ignore_patterns=[".git/*", ".github/*", "tests/*", ".pytest_cache/*", ".ruff_cache/*", "__pycache__/*"],
               commit_message=f"Sync from GitHub main @ {os.environ.get('GITHUB_SHA','')[:12]}",
           )
 
           # Delete files that no longer exist locally. Explicit paths only —
           # wildcard deletes abort the HF server connection. Never delete
-          # data/carriers.db: it lives only on the Space (not tracked in git).
+          # runtime data files (carriers.db, .init_complete, chroma_db/*).
           local = set()
           for root, _, files in os.walk("."):
               if ".git" in root.split(os.sep):
@@ -51,7 +52,11 @@ jobs:
                   local.add(os.path.relpath(os.path.join(root, f), ".").replace(os.sep, "/"))
 
           remote = set(api.list_repo_files(REPO, repo_type="space"))
-          orphans = sorted(remote - local - {"data/carriers.db"})
+          orphans = sorted(
+              p for p in (remote - local)
+              if p not in {"data/carriers.db", "data/.init_complete"}
+              and not p.startswith("data/chroma_db/")
+          )
           if orphans:
               api.create_commit(
                   repo_id=REPO,
