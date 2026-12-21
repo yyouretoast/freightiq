@@ -1,5 +1,6 @@
 import logging
 import threading
+import time
 
 import numpy as np
 
@@ -10,7 +11,8 @@ logger = logging.getLogger(__name__)
 # Singletons and Thread Locks
 _EMBED_MODEL = None
 _CROSS_ENCODER = None
-_CROSS_ENCODER_FAILED = False
+_CROSS_ENCODER_FAILED_AT: float = 0.0
+_CROSS_ENCODER_RETRY_COOLDOWN_SECONDS = 300.0
 
 _embed_lock = threading.Lock()
 _cross_encoder_lock = threading.Lock()
@@ -43,11 +45,23 @@ class _FastCrossEncoderWrapper:
         self._model = TextCrossEncoder(model_name=model_name)
 
     def predict(self, pairs):
-        if not pairs:
+        pair_list = list(pairs)
+        if not pair_list:
             return np.array([], dtype=np.float32)
-        query = pairs[0][0]
-        docs = [p[1] for p in pairs]
-        return np.asarray(list(self._model.rerank(query, docs)), dtype=np.float32)
+        grouped: dict[str, list[tuple[int, str]]] = {}
+        for idx, (query, doc) in enumerate(pair_list):
+            grouped.setdefault(query, []).append((idx, doc))
+        if len(grouped) == 1:
+            query = next(iter(grouped))
+            docs = [doc for _, doc in grouped[query]]
+            return np.asarray(list(self._model.rerank(query, docs)), dtype=np.float32)
+        scores = np.empty(len(pair_list), dtype=np.float32)
+        for query, items in grouped.items():
+            docs = [doc for _, doc in items]
+            group_scores = list(self._model.rerank(query, docs))
+            for (idx, _), score in zip(items, group_scores, strict=True):
+                scores[idx] = float(score)
+        return scores
 
 
 def get_embed_model():
@@ -64,18 +78,33 @@ def get_cross_encoder():
     Cached singleton for the cross-encoder reranker.
     Uses Xenova/ms-marco-MiniLM-L-6-v2 via ONNX Runtime by default.
     """
-    global _CROSS_ENCODER, _CROSS_ENCODER_FAILED
-    if _CROSS_ENCODER is None and not _CROSS_ENCODER_FAILED:
-        with _cross_encoder_lock:
-            if _CROSS_ENCODER is None and not _CROSS_ENCODER_FAILED:
-                model_name = getattr(config, "CROSS_ENCODER_MODEL_NAME", "Xenova/ms-marco-MiniLM-L-6-v2")
-                try:
-                    logger.info(f"Loading ONNX CrossEncoder model: {model_name}")
-                    _CROSS_ENCODER = _FastCrossEncoderWrapper(model_name)
-                except Exception as e:
-                    logger.error(f"Failed to load CrossEncoder ({e}). Will fall back to cosine similarity.")
-                    _CROSS_ENCODER = None
-                    _CROSS_ENCODER_FAILED = True
+    global _CROSS_ENCODER, _CROSS_ENCODER_FAILED_AT
+    if _CROSS_ENCODER is not None:
+        return _CROSS_ENCODER
+    now = time.monotonic()
+    if (
+        _CROSS_ENCODER_FAILED_AT > 0.0
+        and (now - _CROSS_ENCODER_FAILED_AT) < _CROSS_ENCODER_RETRY_COOLDOWN_SECONDS
+    ):
+        return None
+    with _cross_encoder_lock:
+        if _CROSS_ENCODER is not None:
+            return _CROSS_ENCODER
+        now = time.monotonic()
+        if (
+            _CROSS_ENCODER_FAILED_AT > 0.0
+            and (now - _CROSS_ENCODER_FAILED_AT) < _CROSS_ENCODER_RETRY_COOLDOWN_SECONDS
+        ):
+            return None
+        model_name = getattr(config, "CROSS_ENCODER_MODEL_NAME", "Xenova/ms-marco-MiniLM-L-6-v2")
+        try:
+            logger.info(f"Loading ONNX CrossEncoder model: {model_name}")
+            _CROSS_ENCODER = _FastCrossEncoderWrapper(model_name)
+            _CROSS_ENCODER_FAILED_AT = 0.0
+        except Exception as e:
+            logger.error(f"Failed to load CrossEncoder ({e}). Will fall back to cosine similarity.")
+            _CROSS_ENCODER = None
+            _CROSS_ENCODER_FAILED_AT = time.monotonic()
     return _CROSS_ENCODER
 
 def rerank_documents(query, documents, metadatas=None, top_k=5, doc_embeddings=None, query_embedding=None, force_cosine=False):
@@ -93,7 +122,7 @@ def rerank_documents(query, documents, metadatas=None, top_k=5, doc_embeddings=N
             try:
                 pairs = [[query, doc] for doc in documents]
                 scores = cross_encoder.predict(pairs)
-                scores = np.array(scores)
+                scores = np.asarray(scores, dtype=np.float32)
                 logger.info("Reranked candidate documents utilizing pre-trained Cross-Encoder.")
             except Exception as e:
                 logger.error(f"CrossEncoder prediction failed ({e}), falling back to cosine similarity.")
@@ -106,7 +135,7 @@ def rerank_documents(query, documents, metadatas=None, top_k=5, doc_embeddings=N
         if query_embedding is None:
             query_vector = embed_model.encode(query, convert_to_numpy=True)
         else:
-            query_vector = np.array(query_embedding)
+            query_vector = np.asarray(query_embedding, dtype=np.float32)
 
         if doc_embeddings is None:
             doc_vectors = embed_model.encode(documents, convert_to_numpy=True)
@@ -116,7 +145,7 @@ def rerank_documents(query, documents, metadatas=None, top_k=5, doc_embeddings=N
                 missing_docs = [documents[i] for i in missing_indices]
                 encoded_missing = embed_model.encode(missing_docs, convert_to_numpy=True)
                 resolved = list(doc_embeddings)
-                for idx, vec in zip(missing_indices, encoded_missing):
+                for idx, vec in zip(missing_indices, encoded_missing, strict=True):
                     resolved[idx] = vec
                 doc_vectors = np.asarray(resolved, dtype=np.float32)
             else:

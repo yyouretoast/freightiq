@@ -11,13 +11,24 @@ on:
     types: [ completed ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-to-hf-space
+  cancel-in-progress: false
+
 jobs:
   sync-to-hub:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
 
       - name: Upload to Hugging Face (xet)
         env:
@@ -25,6 +36,7 @@ jobs:
         run: |
           pip install --quiet "huggingface_hub[high-level]>=0.34,<2.0"
           python - <<'PY'
+          import fnmatch
           import os
           from huggingface_hub import HfApi, CommitOperationDelete
 
@@ -32,30 +44,61 @@ jobs:
           token = os.environ["HF_TOKEN"]
           api = HfApi(token=token)
 
+          IGNORE_PATTERNS = [
+              ".git/*",
+              ".github/*",
+              ".env",
+              "tests/*",
+              ".pytest_cache/*",
+              ".ruff_cache/*",
+              "__pycache__/*",
+              "**/__pycache__/*",
+              "scratch/*",
+              "report.json",
+              "comment.md",
+              "scenarios/*",
+              "uv.lock",
+          ]
+          PROTECTED_PATHS = {
+              "data/carriers.db",
+              "data/.init_complete",
+              "data/feedback.json",
+          }
+          PROTECTED_PREFIXES = ("data/chroma_db/",)
+
+          def is_ignored(rel_path: str) -> bool:
+              return any(fnmatch.fnmatch(rel_path, pat) for pat in IGNORE_PATTERNS)
+
           # Upload the full tracked tree (add/update, xet-native).
           api.upload_folder(
               folder_path=".",
               repo_id=REPO,
               repo_type="space",
-              ignore_patterns=[".git/*", ".github/*", "tests/*", ".pytest_cache/*", ".ruff_cache/*", "__pycache__/*"],
+              ignore_patterns=IGNORE_PATTERNS,
               commit_message=f"Sync from GitHub main @ {os.environ.get('GITHUB_SHA','')[:12]}",
           )
 
           # Delete files that no longer exist locally. Explicit paths only —
           # wildcard deletes abort the HF server connection. Never delete
-          # runtime data files (carriers.db, .init_complete, chroma_db/*).
+          # runtime data files (carriers.db, .init_complete, feedback.json, chroma_db/*).
           local = set()
-          for root, _, files in os.walk("."):
-              if ".git" in root.split(os.sep):
-                  continue
+          for root, dirs, files in os.walk("."):
+              rel_root = os.path.relpath(root, ".").replace(os.sep, "/")
+              dirs[:] = [
+                  d for d in dirs
+                  if not is_ignored(f"{d}/" if rel_root == "." else f"{rel_root}/{d}/")
+              ]
               for f in files:
-                  local.add(os.path.relpath(os.path.join(root, f), ".").replace(os.sep, "/"))
+                  rel_path = os.path.relpath(os.path.join(root, f), ".").replace(os.sep, "/")
+                  if not is_ignored(rel_path):
+                      local.add(rel_path)
 
           remote = set(api.list_repo_files(REPO, repo_type="space"))
           orphans = sorted(
               p for p in (remote - local)
-              if p not in {"data/carriers.db", "data/.init_complete"}
-              and not p.startswith("data/chroma_db/")
+              if p not in PROTECTED_PATHS
+              and not p.startswith(PROTECTED_PREFIXES)
+              and not is_ignored(p)
           )
           if orphans:
               api.create_commit(
@@ -65,5 +108,5 @@ jobs:
                   commit_message="Sync: remove files deleted from GitHub",
               )
           print("sync complete:", len(remote), "files before,",
-                len(api.list_repo_files(REPO, repo_type="space")), "after")
+                len(remote - set(orphans)), "remaining before upload count")
           PY

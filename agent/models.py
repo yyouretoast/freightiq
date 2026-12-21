@@ -36,9 +36,9 @@ def resolve_api_key(provider: str, user_key: str | None = None) -> str | None:
     provider_lower = provider.lower()
     if provider_lower == "groq":
         return getattr(config, "GROQ_API_KEY", None) or os.getenv("GROQ_API_KEY")
-    elif provider_lower == "openai":
+    if provider_lower == "openai":
         return os.getenv("OPENAI_API_KEY") or getattr(config, "OPENAI_API_KEY", None)
-    elif provider_lower in ("ollama", "local", "openai_compatible"):
+    if provider_lower in ("ollama", "local", "openai_compatible"):
         return os.getenv("OPENAI_API_KEY", "ollama")
     return None
 
@@ -91,11 +91,13 @@ def create_model_instance(
         return llm, bind_tools_safely(llm)
 
     # 2. OpenAI Provider
-    elif provider_lower == "openai":
+    if provider_lower == "openai":
         try:
             from langchain_openai import ChatOpenAI
-        except ImportError:
-            raise ImportError("langchain_openai is required for OpenAI models. Install with: pip install langchain-openai")
+        except ImportError as exc:
+            raise ImportError(
+                "langchain_openai is required for OpenAI models. Install with: pip install langchain-openai"
+            ) from exc
         key = resolve_api_key("openai", api_key)
         if not key:
             raise ValueError("OPENAI_API_KEY is missing.")
@@ -111,11 +113,8 @@ def create_model_instance(
         return llm, bind_tools_safely(llm)
 
     # 3. Local / Ollama / OpenAI-Compatible Provider
-    elif provider_lower in ("ollama", "local", "openai_compatible"):
-        try:
-            from langchain_openai import ChatOpenAI
-        except ImportError:
-            from langchain_community.chat_models import ChatOpenAI
+    if provider_lower in ("ollama", "local", "openai_compatible"):
+        from langchain_openai import ChatOpenAI
         endpoint = base_url or os.getenv("OLLAMA_BASE_URL") or os.getenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
         key = resolve_api_key("ollama", api_key) or "ollama"
         model = model_name or "qwen2.5:14b"
@@ -130,5 +129,4 @@ def create_model_instance(
         )
         return llm, bind_tools_safely(llm)
 
-    else:
-        raise ValueError(f"Unsupported LLM provider '{provider}'. Choose from: {list(SUPPORTED_PROVIDERS.keys())}")
+    raise ValueError(f"Unsupported LLM provider '{provider}'. Choose from: {list(SUPPORTED_PROVIDERS.keys())}")

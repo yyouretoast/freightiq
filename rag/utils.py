@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import tempfile
 from datetime import datetime, timezone
 
 import config
@@ -40,7 +41,7 @@ def format_carrier_document(c):
 def format_message_content(content):
     if isinstance(content, str):
         return content
-    elif isinstance(content, list):
+    if isinstance(content, list):
         text_parts = []
         for block in content:
             if isinstance(block, dict):
@@ -57,7 +58,7 @@ def load_feedback(filepath=None):
     
     with feedback_lock:
         try:
-            with open(feedback_file, "r", encoding="utf-8") as f:
+            with open(feedback_file, encoding="utf-8") as f:
                 content = f.read().strip()
             if not content:
                 return []
@@ -81,7 +82,9 @@ def load_feedback(filepath=None):
 
 def save_feedback(query, response, feedback_type, filepath=None):
     feedback_file = filepath or config.FEEDBACK_PATH
-    os.makedirs(os.path.dirname(feedback_file), exist_ok=True)
+    parent = os.path.dirname(feedback_file)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     
     record = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -94,16 +97,35 @@ def save_feedback(query, response, feedback_type, filepath=None):
     
     with feedback_lock:
         try:
-            # If existing file is a JSON array, migrate to JSONL format once
+            # If existing file is a JSON array, migrate to JSONL format once (peek header only)
             if os.path.exists(feedback_file):
-                with open(feedback_file, "r", encoding="utf-8") as f:
-                    content = f.read().strip()
-                if content.startswith("["):
+                with open(feedback_file, encoding="utf-8") as f:
+                    header = f.read(64).lstrip()
+                if header.startswith("["):
+                    with open(feedback_file, encoding="utf-8") as f:
+                        content = f.read().strip()
                     try:
                         existing = json.loads(content)
                         if isinstance(existing, list):
-                            with open(feedback_file, "w", encoding="utf-8") as f:
-                                f.writelines(json.dumps(item, ensure_ascii=False) + "\n" for item in existing)
+                            tmp_path = None
+                            try:
+                                with tempfile.NamedTemporaryFile(
+                                    mode="w",
+                                    encoding="utf-8",
+                                    dir=parent or ".",
+                                    prefix=".feedback_",
+                                    suffix=".tmp",
+                                    delete=False,
+                                ) as tmp_f:
+                                    tmp_path = tmp_f.name
+                                    tmp_f.writelines(
+                                        json.dumps(item, ensure_ascii=False) + "\n" for item in existing
+                                    )
+                                os.replace(tmp_path, feedback_file)
+                                tmp_path = None
+                            finally:
+                                if tmp_path and os.path.exists(tmp_path):
+                                    os.unlink(tmp_path)
                     except Exception as migrate_e:
                         logger.debug(f"JSON array→JSONL migration skipped: {migrate_e}")
             

@@ -14,9 +14,7 @@ authors = [
 ]
 dependencies = [
     "langgraph>=0.1.0",
-    "langchain>=0.1.0",
     "langchain-groq>=0.1.0",
-    "langchain-community>=0.0.30",
     "langchain-openai>=0.1.0",
     "chromadb>=0.4.0",
     "fastembed>=0.4.0",
@@ -33,6 +31,10 @@ dependencies = [
 dev = [
     "pytest>=7.0.0",
     "ruff>=0.6.0",
+    "pyyaml>=6.0",
+]
+viz = [
+    "matplotlib>=3.7.0",
 ]
 
 [tool.ruff.lint]
@@ -40,8 +42,27 @@ dev = [
 # AGENTS.md mandates fail-soft fallback behavior (reranker cosine fallback,
 # DDG fallback, FMCSA fallback, session-cache safety nets). Every such handler
 # logs or surfaces the error; none swallow silently (S110/S112 are enforced).
+select = [
+    "E4", "E7", "E9", "F",
+    "I", "UP", "B", "SIM", "C4", "PIE", "PT", "RET", "RUF",
+    "S110", "S112", "S310", "S608",
+]
 ignore = [
     "BLE001",
+    "E402",
+    "PT018",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S608"]
+
+[tool.pytest.ini_options]
+addopts = "--strict-markers --strict-config --durations=15"
+testpaths = ["tests"]
+markers = [
+    "unit: fast offline unit tests",
+    "integration: tests requiring seeded local SQLite/ChromaDB",
+    "live: tests requiring external network or LLM API keys",
 ]
 
 [tool.setuptools.packages.find]

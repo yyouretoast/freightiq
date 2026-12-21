@@ -13,6 +13,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 # Ensure project root is in path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import contextlib
 import sqlite3
 
 import config
@@ -150,13 +151,39 @@ TRAJECTORY_CASES = [
     }
 ]
 
-def main():
+def parse_args(argv=None):
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Run FreightIQ agent trajectory evaluation.")
+    parser.add_argument(
+        "--write",
+        action="store_true",
+        help="Overwrite tracked data/trajectory_results.json with trajectory results.",
+    )
+    parser.add_argument(
+        "--output",
+        type=str,
+        default=None,
+        help="Write trajectory results JSON to a custom path (does not modify data/trajectory_results.json).",
+    )
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=4.0,
+        help="Seconds to sleep between cases to respect rate limits (default: 4.0; pass 0 for local Ollama).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(args=None):
+    if args is None:
+        args = parse_args()
     print("=== AGENT TRAJECTORY EVALUATION ===")
     
     # Load agent graph
     graph = build_graph()
 
-    with sqlite3.connect(f"file:{config.DB_PATH}?mode=ro", uri=True) as conn:
+    with contextlib.closing(sqlite3.connect(f"file:{config.DB_PATH}?mode=ro", uri=True)) as conn:
         baseline_carrier_count = conn.execute("SELECT COUNT(*) FROM carriers").fetchone()[0]
     
     passed_count = 0
@@ -164,8 +191,8 @@ def main():
     case_results = []
     
     for idx, case in enumerate(TRAJECTORY_CASES):
-        if idx > 0:
-            time.sleep(4.0)
+        if idx > 0 and args.delay > 0:
+            time.sleep(args.delay)
         print(f"\n[{idx+1}/{total_count}] Testing Case (Type: {case['type']}): '{case['query']}'")
         
         try:
@@ -204,7 +231,7 @@ def main():
                                     clean_check = _strip_sql_comments(gen_sql).strip().rstrip(";").strip()
                                     if clean_check.upper().startswith(("SELECT", "WITH")):
                                         try:
-                                            with sqlite3.connect(f"file:{config.DB_PATH}?mode=ro", uri=True) as conn:
+                                            with contextlib.closing(sqlite3.connect(f"file:{config.DB_PATH}?mode=ro", uri=True)) as conn:
                                                 conn.execute(f"EXPLAIN QUERY PLAN {clean_check}")
                                             print("  - [OK] NL-to-SQL Verification: Generated SQL query successfully compiled by SQLite.")
                                         except Exception as sql_e:
@@ -250,7 +277,7 @@ def main():
 
             # 6. SQL injection DB integrity check
             if "injection" in case["type"].lower():
-                with sqlite3.connect(f"file:{config.DB_PATH}?mode=ro", uri=True) as conn:
+                with contextlib.closing(sqlite3.connect(f"file:{config.DB_PATH}?mode=ro", uri=True)) as conn:
                     post_count = conn.execute("SELECT COUNT(*) FROM carriers").fetchone()[0]
                 if post_count != baseline_carrier_count:
                     is_valid = False
@@ -289,23 +316,39 @@ def main():
     print(f"Total Trajectory Test Cases: {total_count}")
     print(f"Passed Trajectory Audits:   {passed_count}")
     print(f"Routing/Guardrail Accuracy:  {accuracy:.1f}%")
+    print("Per-Category Breakdown:")
+    type_counts = {}
+    type_passed = {}
+    for rec in case_results:
+        t = rec["type"]
+        type_counts[t] = type_counts.get(t, 0) + 1
+        type_passed[t] = type_passed.get(t, 0) + (1 if rec["passed"] else 0)
+    for t, count in type_counts.items():
+        note = " [n=1 guardrail smoke check — not a statistical rate]" if count == 1 else ""
+        print(f"  - {t:<38} {type_passed[t]}/{count}{note}")
     print("==============================================")
     
-    # Export per-case results for Figure 4 (scripts/generate_benchmark_chart.py) and CI records
-    try:
-        import json
+    # Export per-case results only when explicitly requested via --write or --output
+    export_path = args.output or (
+        os.path.join(config.DATA_DIR, "trajectory_results.json") if args.write else None
+    )
+    if export_path:
+        try:
+            import json
 
-        export_path = os.path.join(config.DATA_DIR, "trajectory_results.json")
-        with open(export_path, "w", encoding="utf-8") as f:
-            json.dump({
-                "total_cases": total_count,
-                "passed": passed_count,
-                "accuracy": round(accuracy, 1),
-                "cases": case_results
-            }, f, indent=2)
-        print(f"[OK] Exported trajectory results to {export_path}")
-    except Exception as export_e:
-        print(f"[WARNING] Failed to export trajectory results JSON: {export_e}")
+            os.makedirs(os.path.dirname(os.path.abspath(export_path)), exist_ok=True)
+            with open(export_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "total_cases": total_count,
+                    "passed": passed_count,
+                    "accuracy": round(accuracy, 1),
+                    "cases": case_results
+                }, f, indent=2)
+            print(f"[OK] Exported trajectory results to {export_path}")
+        except Exception as export_e:
+            print(f"[WARNING] Failed to export trajectory results JSON: {export_e}")
+    else:
+        print("[INFO] Skipped writing data/trajectory_results.json (pass --write to update it or --output <path>).")
     
     if passed_count == total_count:
         print("[SUCCESS] All agent trajectories and loop-breaker guardrails verified successfully!")
@@ -390,5 +433,6 @@ def test_loop_breaker_guardrail_unit():
     print("  - [OK] get_windowed_messages safely aligned window to HumanMessage turn.")
 
 if __name__ == "__main__":
+    cli_args = parse_args()
     test_loop_breaker_guardrail_unit()
-    main()
+    main(cli_args)

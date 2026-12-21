@@ -16,6 +16,7 @@ from agent.graph import build_graph
 from agent.nodes import get_windowed_messages
 from rag.utils import format_message_content, load_feedback, save_feedback
 from utils.locks import setup_lock
+from utils.security import _redact_secrets, is_configured_key
 
 logging.basicConfig(
     level=logging.INFO,
@@ -64,7 +65,51 @@ def get_graph():
     logger.info("Compiling agent LangGraph workflow...")
     return build_graph()
 
+
+@st.cache_data(show_spinner=False)
+def _load_styles_css(css_path: str, mtime_ns: int) -> str:
+    with open(css_path, encoding="utf-8") as css_file:
+        return css_file.read()
+
+
+@st.cache_data(show_spinner=False)
+def _cached_feedback_count(path: str, mtime_ns: int, size: int) -> int:
+    with open(path, encoding="utf-8") as f:
+        header = f.read(64).lstrip()
+    if header.startswith("["):
+        return len(load_feedback(filepath=path))
+    with open(path, encoding="utf-8") as f:
+        return sum(1 for line in f if line.strip())
+
+
+def _get_feedback_count() -> int:
+    path = config.FEEDBACK_PATH
+    try:
+        st_info = os.stat(path)
+        return _cached_feedback_count(path, st_info.st_mtime_ns, st_info.st_size)
+    except OSError:
+        return 0
+
+def _collect_runtime_secrets(session_key: str | None = None) -> list[str | None]:
+    secrets: list[str | None] = [
+        os.getenv("GROQ_API_KEY"),
+        getattr(config, "GROQ_API_KEY", None),
+        os.getenv("OPENAI_API_KEY"),
+        getattr(config, "OPENAI_API_KEY", None),
+        os.getenv("TAVILY_API_KEY"),
+        getattr(config, "TAVILY_API_KEY", None),
+        os.getenv("FMCSA_WEB_KEY"),
+        getattr(config, "FMCSA_WEB_KEY", None),
+        session_key,
+    ]
+    for k, v in st.session_state.items():
+        if isinstance(k, str) and k.startswith("custom_key_"):
+            secrets.append(v)
+    return secrets
+
+
 init_sentinel = os.path.join(config.DATA_DIR, ".init_complete")
+_init_error = None
 if not os.path.exists(init_sentinel) or not os.path.exists(config.DB_PATH) or not os.path.exists(config.CHROMA_PATH):
     with setup_lock:
         if not os.path.exists(init_sentinel) or not os.path.exists(config.DB_PATH) or not os.path.exists(config.CHROMA_PATH):
@@ -75,7 +120,8 @@ if not os.path.exists(init_sentinel) or not os.path.exists(config.DB_PATH) or no
                 with open(init_sentinel, "w", encoding="utf-8") as f:
                     f.write("OK")
             except Exception as e:
-                logger.error(f"Failed to auto-initialize data environment: {e}")
+                _init_error = _redact_secrets(str(e), _collect_runtime_secrets())
+                logger.error(f"Failed to auto-initialize data environment: {_init_error}")
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -95,8 +141,8 @@ st.set_page_config(
 
 # UI styling lives in assets/styles.css (kept out of the Python frontend file)
 _css_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "styles.css")
-with open(_css_path, "r", encoding="utf-8") as _css_file:
-    st.markdown(f"<style>\n{_css_file.read()}\n</style>", unsafe_allow_html=True)
+_css_mtime_ns = os.stat(_css_path).st_mtime_ns
+st.markdown(f"<style>\n{_load_styles_css(_css_path, _css_mtime_ns)}\n</style>", unsafe_allow_html=True)
 
 st.markdown("""
 <div class="fiq-header">
@@ -128,6 +174,9 @@ st.markdown("""
     <span class="telemetry-pill">Cross-Encoder Re-ranking</span>
 </div>
 """, unsafe_allow_html=True)
+
+if _init_error:
+    st.error(f"Auto-setup failed: {_init_error}")
 
 def _render_tool_card_html(
     card_class: str, badge_label: str, tool_icon: str, tool_name: str, escaped_output: str
@@ -182,8 +231,7 @@ TOOL_META = {
 reranker_status = "ONNX MiniLM-L6"
 reranker_class = "status-ok"
 
-feedback_data = load_feedback()
-feedback_count = len(feedback_data)
+feedback_count = _get_feedback_count()
 feedback_label = "1 entry" if feedback_count == 1 else f"{feedback_count} entries"
 
 semantic_search_desc = f"FTS5 BM25 + ChromaDB + {reranker_status}"
@@ -217,11 +265,11 @@ with st.sidebar:
     if current_provider == "groq":
         model_options = list(dict.fromkeys([config.AGENT_MODEL, "qwen/qwen3.8-27b", "openai/gpt-oss-120b"]))
         key_label = "Groq API Key (Optional)"
-        default_key_exists = bool(os.getenv("GROQ_API_KEY") or config.GROQ_API_KEY)
+        default_key_exists = is_configured_key(os.getenv("GROQ_API_KEY")) or is_configured_key(config.GROQ_API_KEY)
     elif current_provider == "openai":
         model_options = ["gpt-4o-mini", "gpt-4o"]
         key_label = "OpenAI API Key"
-        default_key_exists = bool(os.getenv("OPENAI_API_KEY") or getattr(config, "OPENAI_API_KEY", None))
+        default_key_exists = is_configured_key(os.getenv("OPENAI_API_KEY")) or is_configured_key(getattr(config, "OPENAI_API_KEY", None))
     else:
         model_options = ["qwen2.5:14b", "llama3.2:latest"]
         key_label = "API Key (Optional for Local)"
@@ -244,7 +292,7 @@ with st.sidebar:
     )
     st.session_state["session_model"] = selected_model
 
-    has_active_key = default_key_exists or bool(user_api_key)
+    has_active_key = default_key_exists or is_configured_key(user_api_key)
     status_class = "status-ok" if has_active_key else "status-err"
     status_text = f"{selected_model} · Connected" if has_active_key else f"{selected_provider_label.split()[0]} Key Missing"
 
@@ -261,7 +309,7 @@ with st.sidebar:
     st.markdown(f"""
     <div class="sidebar-section">
         <div class="sidebar-title">System Status</div>
-        <div style="margin-bottom: 8px;"><span class="status-badge {status_class}">Model: {status_text}</span></div>
+        <div style="margin-bottom: 8px;"><span class="status-badge {status_class}">Model: {escape(status_text)}</span></div>
         <div style="margin-bottom: 8px;"><span class="status-badge {reranker_class}">Re-ranker: {reranker_status}</span></div>
         <div style="font-size: 0.72rem; color: rgba(255,255,255,0.4); margin-top: 4px; margin-left: 2px;">
             Feedback Logs: {feedback_label}
@@ -282,7 +330,7 @@ with st.sidebar:
         st.session_state.voted_message_index = -1
         st.rerun()
 
-for idx, message in enumerate(st.session_state.messages):
+for message in st.session_state.messages:
     if isinstance(message, HumanMessage):
         with st.chat_message("user"):
             st.write(format_message_content(message.content))
@@ -429,13 +477,11 @@ if user_query:
                 st.rerun()
 
         except Exception as e:
-            logger.error(f"Agent execution error: {e}")
-            err_msg = f"Agent error: {e!s}"
+            session_key = st.session_state.get(f"custom_key_{st.session_state.get('session_provider', 'groq')}")
+            safe_err = _redact_secrets(str(e), _collect_runtime_secrets(session_key))
+            logger.error(f"Agent execution error: {safe_err}")
+            err_msg = f"Agent error: {safe_err}"
             st.error(err_msg)
-            st.session_state.messages.append(AIMessage(
-                content=err_msg,
-                additional_kwargs={"tool_executions": turn_tool_cards}
-            ))
 
 # 7. Render feedback button loop only for the final agent message block
 if st.session_state.messages and isinstance(st.session_state.messages[-1], AIMessage):

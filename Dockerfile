@@ -5,6 +5,7 @@ WORKDIR /app
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     HF_HOME=/tmp/hf_home \
+    FASTEMBED_CACHE_PATH=/tmp/fastembed_cache \
     STREAMLIT_BROWSER_GATHER_USAGE_STATS=false
 
 COPY requirements.txt ./
@@ -15,7 +16,7 @@ COPY . .
 # Populate the demonstration registry (idempotent: skipped if carriers.db already present)
 RUN python scripts/seed_db.py
 
-RUN mkdir -p /tmp/hf_home && useradd -m appuser && chown -R appuser:appuser /app /tmp/hf_home
+RUN mkdir -p /tmp/hf_home /tmp/fastembed_cache && useradd -m appuser && chown -R appuser:appuser /app /tmp/hf_home /tmp/fastembed_cache
 USER appuser
 
 EXPOSE 7860

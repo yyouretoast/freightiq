@@ -47,6 +47,8 @@ FAILOVER_COOLDOWN_SECONDS = 300.0  # 5 minutes cooldown to restore primary model
 SESSION_CACHE_MAXSIZE = 64
 SESSION_CACHE_TTL_SECONDS = 1800.0
 _session_cache: OrderedDict[tuple, tuple[float, tuple]] = OrderedDict()
+# Session-scoped failover redirects: (provider, model, key_hash, base_url) -> (expires_at, alt_model)
+_session_failover_redirects: OrderedDict[tuple, tuple[float, str]] = OrderedDict()
 _session_cache_lock = threading.Lock()
 
 
@@ -81,22 +83,35 @@ def reset_active_models():
         _last_failover_time = 0.0
     with _session_cache_lock:
         _session_cache.clear()
+        _session_failover_redirects.clear()
 
 def get_active_models(configurable: dict | None = None):
     global _active_llm, _active_llm_with_tools, _last_failover_time
     
     # 1. If session-level configuration is passed, use session-scoped instance to prevent crosstalk
     if configurable and any(k in configurable for k in ("provider", "model", "api_key", "base_url")):
-        provider = configurable.get("provider") or config.LLM_PROVIDER
+        provider = (configurable.get("provider") or config.LLM_PROVIDER).lower()
         model = configurable.get("model") or config.AGENT_MODEL
         api_key = configurable.get("api_key")
         base_url = configurable.get("base_url")
-        cache_key = (provider, model, _hash_api_key(api_key), base_url)
-        
+        key_hash = _hash_api_key(api_key)
+        requested_key = (provider, model, key_hash, base_url)
+        now = time.time()
+
         with _session_cache_lock:
+            redirect = _session_failover_redirects.get(requested_key)
+            if redirect is not None:
+                expires_at, alt_model = redirect
+                if now < expires_at:
+                    _session_failover_redirects.move_to_end(requested_key)
+                    model = alt_model
+                else:
+                    del _session_failover_redirects[requested_key]
+
+            cache_key = (provider, model, key_hash, base_url)
             if cache_key in _session_cache:
                 cached_ts, cached_models = _session_cache[cache_key]
-                if time.time() - cached_ts < SESSION_CACHE_TTL_SECONDS:
+                if now - cached_ts < SESSION_CACHE_TTL_SECONDS:
                     _session_cache.move_to_end(cache_key)
                     return cached_models
                 del _session_cache[cache_key]
@@ -131,11 +146,11 @@ def get_active_models(configurable: dict | None = None):
 SIBLING_MODEL_MAP = {
     # qwen/qwen3.6-27b does not exist on Groq (verified via GET /openai/v1/models);
     # the only comparable text sibling is openai/gpt-oss-120b.
-    "groq": lambda curr: "openai/gpt-oss-120b" if "qwen" in curr else "qwen/qwen3.8-27b",
-    "openai": lambda curr: "gpt-4o" if "mini" in curr else "gpt-4o-mini",
-    "ollama": lambda curr: "llama3.2:latest" if "qwen" in curr else "qwen2.5:14b",
-    "local": lambda curr: "llama3.2:latest" if "qwen" in curr else "qwen2.5:14b",
-    "openai_compatible": lambda curr: "llama3.2:latest" if "qwen" in curr else "qwen2.5:14b",
+    "groq": lambda curr: "openai/gpt-oss-120b" if "qwen" in curr.lower() else "qwen/qwen3.8-27b",
+    "openai": lambda curr: "gpt-4o" if "mini" in curr.lower() else "gpt-4o-mini",
+    "ollama": lambda curr: "llama3.2:latest" if "qwen" in curr.lower() else "qwen2.5:14b",
+    "local": lambda curr: "llama3.2:latest" if "qwen" in curr.lower() else "qwen2.5:14b",
+    "openai_compatible": lambda curr: "llama3.2:latest" if "qwen" in curr.lower() else "qwen2.5:14b",
 }
 
 def _extract_model_name(llm_obj) -> str:
@@ -156,24 +171,34 @@ def switch_to_sibling(current_model_name: str = "", configurable: dict | None = 
     # 1. Session-scoped failover
     if configurable and any(k in configurable for k in ("provider", "model", "api_key", "base_url")):
         provider = (configurable.get("provider") or config.LLM_PROVIDER).lower()
-        current = (
-            current_model_name
-            or configurable.get("model")
-            or config.AGENT_MODEL
-        )
+        primary_model = configurable.get("model") or config.AGENT_MODEL
+        current = current_model_name or primary_model
+        api_key = configurable.get("api_key")
+        base_url = configurable.get("base_url")
         mapper = SIBLING_MODEL_MAP.get(provider, SIBLING_MODEL_MAP["groq"])
         alt_model = mapper(current)
         logger.warning(
             f"Switching session model from '{current}' to sibling '{alt_model}' (provider: {provider})."
         )
-        
-        configurable["model"] = alt_model
-        
+
+        primary_key = (provider, primary_model, _hash_api_key(api_key), base_url)
+        with _session_cache_lock:
+            if alt_model == primary_model:
+                _session_failover_redirects.pop(primary_key, None)
+            else:
+                _session_failover_redirects[primary_key] = (
+                    time.time() + FAILOVER_COOLDOWN_SECONDS,
+                    alt_model,
+                )
+                _session_failover_redirects.move_to_end(primary_key)
+                while len(_session_failover_redirects) > SESSION_CACHE_MAXSIZE:
+                    _session_failover_redirects.popitem(last=False)
+
         return _create_session_models(
             provider,
             alt_model,
-            api_key=configurable.get("api_key"),
-            base_url=configurable.get("base_url")
+            api_key=api_key,
+            base_url=base_url,
         )
 
     # 2. Process-global failover
@@ -314,7 +339,11 @@ def _prepare_context_messages(messages):
 def _invoke_loop_guardrail(messages, directive: str, configurable=None) -> dict:
     """Terminal guardrail response: re-invoke the *unbound* LLM with a directive forcing
     plain-text synthesis, bypassing further tool routing for the current turn."""
-    messages_with_warning = [SystemMessage(content=SYSTEM_PROMPT)] + _prepare_context_messages(messages) + [HumanMessage(content=directive)]
+    messages_with_warning = [
+        SystemMessage(content=SYSTEM_PROMPT),
+        *_prepare_context_messages(messages),
+        HumanMessage(content=directive),
+    ]
     response = _invoke_with_retry(False, messages_with_warning, configurable=configurable)
     return {"messages": [response]}
 
@@ -365,7 +394,9 @@ def agent_node(state: AgentState, config: RunnableConfig | None = None):
         last_tool_name = None
         for m in reversed(current_turn_msgs):
             if isinstance(m, AIMessage) and m.tool_calls:
-                tname = m.tool_calls[0]["name"]
+                tname = m.tool_calls[0].get("name")
+                if not tname:
+                    continue
                 if last_tool_name is None:
                     last_tool_name = tname
                     consecutive_tool_count = 1
@@ -384,7 +415,7 @@ def agent_node(state: AgentState, config: RunnableConfig | None = None):
             )
             return _invoke_loop_guardrail(messages, loop_break_directive, configurable=configurable)
                 
-    messages_with_system = [SystemMessage(content=SYSTEM_PROMPT)] + _prepare_context_messages(messages)
+    messages_with_system = [SystemMessage(content=SYSTEM_PROMPT), *_prepare_context_messages(messages)]
     response = _invoke_with_retry(True, messages_with_system, configurable=configurable)
     return {"messages": [response]}
 

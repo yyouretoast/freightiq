@@ -13,10 +13,11 @@ def ingest_chroma(force=False):
     if not os.path.exists(json_path):
         raise FileNotFoundError(f"Source carriers.json not found at {json_path}. Run generate_carriers.py first.")
 
-    with open(json_path, "r", encoding="utf-8") as f:
+    with open(json_path, encoding="utf-8") as f:
         carriers = json.load(f)
 
     # Initialize a single client instance reused for both the idempotency check and the upsert
+    os.makedirs(config.CHROMA_PATH, exist_ok=True)
     chroma_client = chromadb.PersistentClient(path=config.CHROMA_PATH)
 
     # Idempotency check: skip re-encoding only if collection count matches source data (unless force=True)
@@ -32,7 +33,7 @@ def ingest_chroma(force=False):
             if collection.count() == len(carriers):
                 print(f"Chroma collection already populated with {len(carriers)} documents. Skipping embedding ingestion...")
                 return
-            elif collection.count() > 0:
+            if collection.count() > 0:
                 print(f"Chroma collection document count mismatch ({collection.count()} vs {len(carriers)}). Re-ingesting...")
                 chroma_client.delete_collection(name=config.CHROMA_COLLECTION_NAME)
         except Exception as e:
@@ -56,12 +57,15 @@ def ingest_chroma(force=False):
     collection = chroma_client.get_or_create_collection(name=config.CHROMA_COLLECTION_NAME)
 
     print("Upserting documents to ChromaDB...")
-    collection.upsert(
-        ids=ids,
-        embeddings=embeddings,
-        documents=documents,
-        metadatas=metadatas
-    )
+    batch_size = 128
+    for start in range(0, len(ids), batch_size):
+        end = start + batch_size
+        collection.upsert(
+            ids=ids[start:end],
+            embeddings=embeddings[start:end],
+            documents=documents[start:end],
+            metadatas=metadatas[start:end],
+        )
 
     print(f"Successfully ingested {len(carriers)} documents into ChromaDB.")
 

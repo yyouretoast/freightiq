@@ -10,7 +10,7 @@ pinned: false
 
 # FreightIQ
 
-Freight carrier query routing engine built with LangGraph. Resolves discrete constraints (states, equipment, safety ratings) via sub-millisecond SQLite queries and qualitative operational capabilities via hybrid FTS5 BM25 + dense vector retrieval with neural Cross-Encoder re-ranking.
+Freight carrier query routing engine built with LangGraph. Resolves discrete constraints (states, equipment, safety ratings) via ~3.7 ms read-only SQLite queries and qualitative operational capabilities via hybrid FTS5 BM25 + dense vector retrieval with neural Cross-Encoder re-ranking.
 
 [![Hugging Face Spaces](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Spaces-blue?style=flat-square)](https://huggingface.co/spaces/yyouretoast/freightiq)
 [![FreightIQ Verification CI](https://github.com/yyouretoast/freightiq/actions/workflows/verify.yml/badge.svg)](https://github.com/yyouretoast/freightiq/actions/workflows/verify.yml)
@@ -55,7 +55,7 @@ Freight carrier query routing engine built with LangGraph. Resolves discrete con
 
 ## Key Features
 
-- **Dual-Modality Query Routing** — Deterministic constraints resolved by read-only SQLite in ~5 ms; qualitative capabilities via hybrid FTS5 BM25 + dense ChromaDB retrieval, RRF-fused and neural Cross-Encoder re-ranked (**Hit@1 0.717 → MRR 0.781** on the 60-query benchmark).
+- **Dual-Modality Query Routing** — Deterministic constraints resolved by read-only SQLite in ~3.7 ms; qualitative capabilities via hybrid FTS5 BM25 + dense ChromaDB retrieval, RRF-fused and neural Cross-Encoder re-ranked (**Hit@1 0.717 → MRR 0.781** on the 60-query benchmark).
 - **Five Domain Tools** — `carrier_sql_query`, `carrier_semantic_search`, `check_fmcsa_authority` (live USDOT compliance gating), `freight_class_calculator` (NMFC density tiers & exception rules), and `web_search` (Tavily → DuckDuckGo fallback).
 - **Compliance-First Safety Gating** — Mandatory federal safety-rating enforcement (`FAIL — DO NOT DISPATCH` for unsatisfactory ratings); zero-row relaxation and fallback logic can never weaken safety or hazmat filters.
 - **Agent Resilience** — Sibling-model failover with automated cooldown, turn-scoped loop breaker, 8-message context window, and bounded tool output — engineered against Groq free-tier rate limits and model hallucinated SQL.
@@ -68,7 +68,7 @@ Freight carrier query routing engine built with LangGraph. Resolves discrete con
 Commercial freight inquiries fall into two distinct retrieval categories:
 
 - **Deterministic Relational Queries** (e.g., *"Find flatbed carriers in Ohio with a satisfactory safety rating"*):  
-  Dense vector search approximates semantic similarity and can retrieve carriers in adjacent states or with missing certifications. These queries route to **SQLite**, where discrete constraints evaluate with 100% precision in ~5 ms (measured).
+  Dense vector search approximates semantic similarity and can retrieve carriers in adjacent states or with missing certifications. These queries route to **SQLite**, where discrete constraints evaluate with 100% precision in ~3.7 ms (measured).
 
 - **Qualitative Domain Queries** (e.g., *"Carriers specializing in perishable pharmaceutical cold chain with continuous monitoring"*):  
   Relational schemas cannot easily filter descriptive operational capabilities, equipment details, or specialized handling terms. These queries route to a **hybrid search pipeline** (FTS5 BM25 + dense ChromaDB embeddings fused via RRF and re-ranked with a neural Cross-Encoder).
@@ -167,7 +167,7 @@ flowchart TD
   1. Lexical retrieval via SQLite FTS5 inverted index (BM25) with regex tokenization and stop-word filtering.
   2. Dense vector retrieval via ChromaDB (`all-MiniLM-L6-v2`).
   3. Candidate fusion via Reciprocal Rank Fusion ($k=60$) over the top 25 lexical and top 30 dense results.
-  4. Neural re-ranking of the top 15 fused candidates via `cross-encoder/ms-marco-MiniLM-L-6-v2` (falls back to dense cosine similarity if unavailable).
+  4. Neural re-ranking of the top 15 fused candidates via ONNX Runtime (`fastembed`) `Xenova/ms-marco-MiniLM-L-6-v2` (falls back to dense cosine similarity if unavailable).
 
 ### 3. `check_fmcsa_authority`
 - Queries the FMCSA QCMobile JSON REST API (`mobile.fmcsa.dot.gov/qc/services/carriers/`) using a USDOT number, parameterized via `FMCSA_WEB_KEY`.
@@ -223,7 +223,7 @@ Evaluated against 500 commercial carrier profiles using 60 test queries in `test
 | Category | Description | Base Vector Hit@1 (MRR) | FTS5 BM25 Hit@1 (MRR) | Hybrid Cross-Encoder Hit@1 (MRR) |
 | :--- | :--- | :---: | :---: | :---: |
 | **Structured (20 queries)** | Hard attributes (state, safety rating, equipment) | 0.350 (0.508) | 0.650 (0.756) | **0.900 (0.942)** |
-| **Qualitative (20 queries)** | Freight jargon, certifications, service capabilities (natural language) | 0.450 (0.570) | 0.600 (0.610) | **0.650 (0.727)** |
+| **Qualitative (20 queries)** | Freight jargon, certifications, service capabilities (natural language) | 0.450 (0.568) | 0.600 (0.610) | **0.650 (0.727)** |
 | **Multi-Constraint Hybrid (20 queries)** | Geographic/equipment filter + qualitative need | 0.150 (0.260) | 0.150 (0.239) | **0.600 (0.675)** |
 
 </details>
@@ -271,8 +271,8 @@ Evaluated against 500 commercial carrier profiles using 60 test queries in `test
 
 | Routing Modality | Example Query | Active Path | Execution & Precision Rationale |
 | :--- | :--- | :--- | :--- |
-| **Deterministic Relational Filter** | *"Find flatbed carriers in Ohio with a satisfactory safety rating."* | `carrier_sql_query` | Evaluates discrete constraints (`hq_state = 'OH'`, `equipment_types`, `safety_rating`) in ~5 ms (measured) with exact matching, avoiding approximate nearest-neighbor errors on discrete attributes. |
-| **Unstructured Domain Jargon** | *"Carriers specializing in perishable pharmaceutical cold chain with continuous temp monitoring."* | `carrier_semantic_search` | FTS5 BM25 + dense ChromaDB embeddings fused via RRF ($k=60$) and re-ranked with `cross-encoder/ms-marco-MiniLM-L-6-v2` (0.727 MRR). |
+| **Deterministic Relational Filter** | *"Find flatbed carriers in Ohio with a satisfactory safety rating."* | `carrier_sql_query` | Evaluates discrete constraints (`hq_state = 'OH'`, `equipment_types`, `safety_rating`) in ~3.7 ms (measured) with exact matching, avoiding approximate nearest-neighbor errors on discrete attributes. |
+| **Unstructured Domain Jargon** | *"Carriers specializing in perishable pharmaceutical cold chain with continuous temp monitoring."* | `carrier_semantic_search` | FTS5 BM25 + dense ChromaDB embeddings fused via RRF ($k=60$) and re-ranked with `Xenova/ms-marco-MiniLM-L-6-v2` via ONNX Runtime (`fastembed`, 0.727 MRR). |
 | **Automated Zero-Row Relaxation** | *"Find carriers headquartered in Alaska with refrigerated units handling hazmat."* | `carrier_sql_query` | Zero rows match strict multi-clause conditions; tool preserves compliance/hazmat constraints and returns alternative candidates with notice. |
 | **Federal Authority & Safety Gating** | *"Check the FMCSA operating authority and safety audit status for USDOT 3780770."* | `check_fmcsa_authority` | Queries the federal QCMobile REST service (or simulated demonstration registry fallback) to enforce mandatory compliance gating (`PASS`, `WARNING`, or `FAIL — DO NOT DISPATCH`). |
 | **Deterministic NMFC Classification** | *"Calculate the freight class for a 1,200 lbs pallet measuring 48x48x48 inches."* | `freight_class_calculator` | Computes shipment density ($18.75\text{ lb/cu ft}$), maps to NMFC Class 70, and evaluates 3-word negation windows for commodity exceptions (e.g. insulation). |
@@ -400,7 +400,7 @@ freightiq/
 ├── utils/
 │   └── locks.py                   # Thread-safe concurrency locks
 ├── app.py                         # Streamlit UI
-├── Dockerfile                     # Hugging Face Spaces container (docker SDK)
+├── Dockerfile                     # Optional self-hosted/fallback container
 ├── config.py                      # Global configuration
 ├── AGENTS.md                      # Operational guidelines for AI coding agents
 ├── DATA.md                        # Dataset schema & provenance

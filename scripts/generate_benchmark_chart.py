@@ -28,7 +28,7 @@ def generate_figure_1_retrieval_benchmark():
     results_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "benchmark_results.json")
     if os.path.exists(results_path):
         import json
-        with open(results_path, "r", encoding="utf-8") as f:
+        with open(results_path, encoding="utf-8") as f:
             bench_data = json.load(f).get("overall", {})
         strat_keys = [
             "SQLite Exact Query",
@@ -115,7 +115,7 @@ def generate_figure_2_latency_tradeoff():
     latencies = {}
     if os.path.exists(results_path):
         import json
-        with open(results_path, "r", encoding="utf-8") as f:
+        with open(results_path, encoding="utf-8") as f:
             bench_data = json.load(f).get("overall", {})
         sqlite_mrr = bench_data.get("SQLite Exact Query", {}).get("mrr", 1.0)
         sqlite_h1 = bench_data.get("SQLite Exact Query", {}).get("hit@1", 1.0)
@@ -230,7 +230,7 @@ def generate_figure_3_stratified_categories():
     results_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "benchmark_results.json")
     if os.path.exists(results_path):
         import json
-        with open(results_path, "r", encoding="utf-8") as f:
+        with open(results_path, encoding="utf-8") as f:
             cat_data = json.load(f).get("categories", {})
         cat_keys = ["Structured", "Qualitative", "Hybrid"]
         h1_dense = [cat_data.get(k, {}).get("ChromaDB Base Vector", {}).get("hit@1", 0.0) for k in cat_keys]
@@ -318,7 +318,7 @@ def generate_figure_4_trajectory_matrix():
     measured = None
     if os.path.exists(results_path):
         import json
-        with open(results_path, "r", encoding="utf-8") as f:
+        with open(results_path, encoding="utf-8") as f:
             measured = json.load(f).get("cases")
 
     if measured:
@@ -329,7 +329,7 @@ def generate_figure_4_trajectory_matrix():
             if t not in type_order:
                 type_order.append(t)
         matrix = np.zeros((len(type_order), len(tool_columns)), dtype=int)
-        row_counts = {t: 0 for t in type_order}
+        row_counts = dict.fromkeys(type_order, 0)
         for rec in measured:
             i = type_order.index(rec.get("type", "Unknown"))
             row_counts[rec.get("type", "Unknown")] += 1

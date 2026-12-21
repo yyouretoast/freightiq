@@ -43,6 +43,7 @@ def main():
         sys.exit(1)
         
     # Write init sentinel
+    os.makedirs(config.DATA_DIR, exist_ok=True)
     sentinel_path = os.path.join(config.DATA_DIR, ".init_complete")
     with open(sentinel_path, "w", encoding="utf-8") as f:
         f.write("OK")

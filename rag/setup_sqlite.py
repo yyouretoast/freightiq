@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import sqlite3
@@ -14,14 +15,14 @@ def setup_sqlite(force=False):
         
     print("Setting up SQLite database...")
     
-    with open(json_path, "r", encoding="utf-8") as f:
+    with open(json_path, encoding="utf-8") as f:
         carriers = json.load(f)
     target_count = len(carriers)
 
     # Check if table already exists and is populated to implement idempotency
     if not force and os.path.exists(db_path):
         try:
-            with sqlite3.connect(db_path) as conn:
+            with contextlib.closing(sqlite3.connect(db_path)) as conn:
                 cursor = conn.cursor()
                 cursor.execute("PRAGMA journal_mode=WAL;")
                 cursor.execute("SELECT COUNT(*) FROM carriers")
@@ -34,7 +35,11 @@ def setup_sqlite(force=False):
         except sqlite3.OperationalError:
             pass
             
-    with sqlite3.connect(db_path) as conn:
+    db_dir = os.path.dirname(db_path)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
+
+    with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
         cursor = conn.cursor()
         cursor.execute("PRAGMA journal_mode=WAL;")
         cursor.execute("DROP TABLE IF EXISTS carriers_fts")

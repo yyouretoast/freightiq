@@ -8,9 +8,6 @@ import os
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 
-# Auto-create runtime directories
-os.makedirs(DATA_DIR, exist_ok=True)
-
 # Database & Storage Paths
 DB_PATH = os.path.join(DATA_DIR, "carriers.db")
 CHROMA_PATH = os.path.join(DATA_DIR, "chroma_db")
@@ -30,7 +27,17 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 FMCSA_WEB_KEY = os.getenv("FMCSA_WEB_KEY")
 TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
-MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "950"))
+def _parse_max_output_tokens(raw: str | None, default: int = 950) -> int:
+    """Parse MAX_OUTPUT_TOKENS into a safe positive integer."""
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(1, int(raw.strip()))
+    except ValueError:
+        return default
+
+
+MAX_OUTPUT_TOKENS = _parse_max_output_tokens(os.getenv("MAX_OUTPUT_TOKENS"), default=950)
 
 # Retrieval Parameters
 SEMANTIC_POOL_SIZE = 15

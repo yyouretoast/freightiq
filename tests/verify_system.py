@@ -1,3 +1,4 @@
+import contextlib
 import os
 import sys
 
@@ -8,10 +9,8 @@ load_dotenv()
 
 # Ensure stdout handles UTF-8 on Windows console
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
-    try:
+    with contextlib.suppress(Exception):
         sys.stdout.reconfigure(encoding="utf-8")
-    except Exception:  # noqa: S110 — console reconfigure failure is harmless (runs before logging exists)
-        pass
 
 # Ensure project root is in path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -86,19 +85,21 @@ def test_web_search():
     result = web_search.invoke({"query": query})
     print(result[:300] + "...")
     
-    # Note: DuckDuckGo occasionally rate-limits programmatic requests.
-    # We warn rather than fail to prevent third-party rate limits from breaking CI/CD tests.
-    if "No web search results" in result or "temporarily unavailable" in result:
-        print("[WARNING] Web search tool did not return results (possibly throttled by DDG). Tool is functional.")
-    else:
-        print("[OK] Live Web API queries validated successfully.")
+    # Distinguish live PASS from SKIPPED (offline / upstream rate-limit) so
+    # network unavailability is never reported as a passing live search check.
+    if "temporarily unavailable" in result or "No web search results" in result:
+        print("[SKIPPED (offline)] Web search unavailable or returned no results (offline or rate-limited).")
+        return "SKIPPED (offline)"
+    assert "Title:" in result, f"Web search returned unexpected output format: {result[:200]}"
+    print("[PASS] Live Web API queries validated successfully.")
+    return "PASS"
 
 def test_fmcsa_authority():
     print("\n--- 5. Testing FMCSA Registry Verification & Safety Compliance ---")
 
     # Resolve a live DOT from the database (never rely on a hardcoded DOT, which can drift from the seed data)
     import sqlite3
-    with sqlite3.connect(f"file:{config.DB_PATH}?mode=ro", uri=True) as conn:
+    with contextlib.closing(sqlite3.connect(f"file:{config.DB_PATH}?mode=ro", uri=True)) as conn:
         probe_row = conn.execute("SELECT dot_number FROM carriers LIMIT 1").fetchone()
     probe_dot = str(probe_row[0]) if probe_row else "0000000"
 
@@ -107,13 +108,13 @@ def test_fmcsa_authority():
     assert "FMCSA" in result and probe_dot in result, "FMCSA authority check returned unexpected output format."
     
     # Verify compliance gating: Unsatisfactory safety carriers MUST fail verification
-    with sqlite3.connect(f"file:{config.DB_PATH}?mode=ro", uri=True) as conn:
+    with contextlib.closing(sqlite3.connect(f"file:{config.DB_PATH}?mode=ro", uri=True)) as conn:
         # 1. Test local database fallback on satisfactory carrier
         sat_row = conn.execute("SELECT dot_number FROM carriers WHERE safety_rating = 'satisfactory' LIMIT 1").fetchone()
         if sat_row:
             sat_dot = sat_row[0]
             sat_result = check_fmcsa_authority.invoke({"dot_number": sat_dot})
-            assert "PASS" in sat_result, f"FMCSA verification failed for satisfactory carrier #{sat_dot}!"
+            assert "FreightIQ Verification: PASS" in sat_result, f"FMCSA verification failed for satisfactory carrier #{sat_dot}!"
             print(f"[OK] Local registry fallback verified: satisfactory carrier #{sat_dot} passed audit.")
 
         # 2. Test compliance gating on unsatisfactory carrier
@@ -121,7 +122,7 @@ def test_fmcsa_authority():
         if unsat_row:
             unsat_dot = unsat_row[0]
             unsat_result = check_fmcsa_authority.invoke({"dot_number": unsat_dot})
-            assert "FAIL" in unsat_result or "DO NOT DISPATCH" in unsat_result, f"FMCSA verification failed to flag unsatisfactory carrier #{unsat_dot}!"
+            assert "FAIL — DO NOT DISPATCH" in unsat_result, f"FMCSA verification failed to flag unsatisfactory carrier #{unsat_dot}!"
             print(f"[OK] Safety rating audit gating verified: carrier #{unsat_dot} properly flagged as FAIL / DO NOT DISPATCH.")
     
     print("[OK] FMCSA authority verification and compliance gating validated successfully.")
@@ -175,14 +176,15 @@ def main():
         test_calculators()
         test_sql_retrieval()
         test_semantic_retrieval()
-        test_web_search()
+        web_status = test_web_search()
         test_fmcsa_authority()
+        web_note = " (Test 4: SKIPPED (offline))" if web_status == "SKIPPED (offline)" else ""
         if has_api_key:
             test_agent_graph()
-            print("\n[SUCCESS] ALL TESTS (1-6) PASSED: LLM agent orchestration and all 5 domain tools verified.")
+            print(f"\n[SUCCESS] ALL TESTS (1-6) PASSED{web_note}: LLM agent orchestration and domain tools verified.")
         else:
             print("\n[SKIP] Skipping Test 6: Agent Graph Routing (Requires live GROQ_API_KEY)")
-            print("\n[SUCCESS] ALL OFFLINE TESTS (1-5) PASSED: Domain tools, calculations, and safety gating verified.")
+            print(f"\n[SUCCESS] OFFLINE TESTS (1-5) COMPLETED{web_note}: Domain tools, calculations, and safety gating verified.")
     except Exception as e:
         print(f"\n[ERROR] VERIFICATION FAILED: {e!s}")
         sys.exit(1)

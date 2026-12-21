@@ -1,9 +1,13 @@
+import contextlib
+import functools
 import json
 import logging
 import os
 import re
 import sqlite3
 import threading
+import time
+from pathlib import Path
 
 import config
 from rag.reranker import get_embed_model, rerank_documents
@@ -27,6 +31,26 @@ STOP_WORDS = {
 _CHROMA_COLLECTION = None
 _chroma_lock = threading.Lock()
 
+@functools.lru_cache(maxsize=8)
+def _ro_sqlite_uri(path: str) -> str:
+    """Build an RFC 3986 percent-encoded read-only SQLite file URI."""
+    return f"{Path(path).resolve().as_uri()}?mode=ro"
+
+
+def reset_chroma_collection() -> None:
+    """Clear the cached ChromaDB collection handle so the next lookup reconnects."""
+    global _CHROMA_COLLECTION
+    with _chroma_lock:
+        _CHROMA_COLLECTION = None
+
+
+def _is_collection_not_found_error(exc: Exception) -> bool:
+    if type(exc).__name__ in {"NotFoundError", "InvalidCollectionException"}:
+        return True
+    msg = str(exc).lower()
+    return "collection" in msg and ("does not exist" in msg or "not found" in msg)
+
+
 def get_chroma_collection():
     global _CHROMA_COLLECTION
     if _CHROMA_COLLECTION is None:
@@ -49,7 +73,7 @@ def fetch_carrier_by_dot(dot_number) -> dict | None:
         return None
     conn = None
     try:
-        conn = sqlite3.connect(f"file:{config.DB_PATH}?mode=ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(_ro_sqlite_uri(config.DB_PATH), uri=True, timeout=5.0)
         conn.row_factory = sqlite3.Row
         row = conn.execute(
             "SELECT carrier_name, mc_number, hq_state, safety_rating, years_operating "
@@ -89,7 +113,7 @@ def retrieve_carriers_bm25(query: str, limit: int = 25) -> list[dict]:
         return []
     conn = None
     try:
-        conn = sqlite3.connect(f"file:{config.DB_PATH}?mode=ro", uri=True, timeout=10.0)
+        conn = sqlite3.connect(_ro_sqlite_uri(config.DB_PATH), uri=True, timeout=10.0)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         cursor.execute("""
@@ -150,7 +174,117 @@ def reciprocal_rank_fusion(bm25_cands: list[dict], dense_cands: list[dict], k: i
     sorted_dots = sorted(scores.keys(), key=lambda d: scores[d], reverse=True)
     return [doc_map[d] for d in sorted_dots[:top_n]]
 
-def retrieve_carriers_semantic(query, k=config.SEMANTIC_RETRIEVAL_K):
+def _fetch_dense_candidates(query_vector: list[float]) -> list[dict]:
+    """Query ChromaDB for dense candidates, retrying once if the collection handle is stale."""
+    for attempt in range(2):
+        try:
+            collection = get_chroma_collection()
+            total_docs = collection.count()
+            dense_cands = []
+            if total_docs > 0:
+                n_results = min(config.SEMANTIC_POOL_SIZE * 2, total_docs)
+                results = collection.query(
+                    query_embeddings=[query_vector],
+                    n_results=n_results,
+                    include=["documents", "metadatas", "embeddings"]
+                )
+                if results and results["documents"] and results["documents"][0]:
+                    embs_outer = results.get("embeddings")
+                    doc_embs = (
+                        embs_outer[0]
+                        if embs_outer is not None and len(embs_outer) > 0
+                        else [None] * len(results["documents"][0])
+                    )
+                    for doc, meta, emb in zip(
+                        results["documents"][0],
+                        results["metadatas"][0],
+                        doc_embs,
+                        strict=True,
+                    ):
+                        dense_cands.append({
+                            "dot_number": str(meta["dot_number"]),
+                            "carrier_name": meta.get("carrier_name", ""),
+                            "hq_state": meta.get("hq_state", ""),
+                            "safety_rating": meta.get("safety_rating", ""),
+                            "document": doc,
+                            "metadata": meta,
+                            "embedding": emb,
+                        })
+            return dense_cands
+        except Exception as e:
+            if attempt == 0 and _is_collection_not_found_error(e):
+                logger.warning(f"ChromaDB collection handle stale ({e}); resetting and retrying once.")
+                reset_chroma_collection()
+                continue
+            raise
+    return []
+
+
+def retrieve_carriers_hybrid_ranked(
+    query: str,
+    k: int = config.SEMANTIC_RETRIEVAL_K,
+    force_cosine: bool = False,
+    fallback_to_bm25: bool = False,
+) -> list[dict]:
+    """Run BM25 + ChromaDB dense retrieval, RRF fusion, and reranking; return ranked dicts."""
+    # 1. Lexical candidate retrieval
+    bm25_cands = retrieve_carriers_bm25(query, limit=25)
+
+    # 2. Dense semantic candidate retrieval
+    try:
+        embed_model = get_embed_model()
+        query_vector = embed_model.encode(query, convert_to_numpy=True).tolist()
+        dense_cands = _fetch_dense_candidates(query_vector)
+    except Exception as e:
+        if fallback_to_bm25 and bm25_cands:
+            logger.warning(
+                f"Dense retrieval unavailable ({e}); falling back to top-{k} BM25 candidates."
+            )
+            return bm25_cands[:k]
+        raise
+
+    # 3. Reciprocal Rank Fusion
+    fused_cands = reciprocal_rank_fusion(
+        bm25_cands, dense_cands, k=60, top_n=config.SEMANTIC_POOL_SIZE
+    )
+    if not fused_cands:
+        return []
+
+    docs = [c["document"] for c in fused_cands]
+    metadatas = [c["metadata"] for c in fused_cands]
+    doc_embeddings = [c.get("embedding") for c in fused_cands]
+
+    # Fetch stored vectors from ChromaDB for BM25-only hits to avoid ONNX re-encoding on cosine fallback.
+    if force_cosine:
+        missing_indices = [i for i, emb in enumerate(doc_embeddings) if emb is None]
+        if missing_indices:
+            missing_ids = [fused_cands[i]["dot_number"] for i in missing_indices]
+            try:
+                stored = get_chroma_collection().get(ids=missing_ids, include=["embeddings"])
+                stored_ids = stored.get("ids") or []
+                stored_embs = stored.get("embeddings")
+                if stored_ids and stored_embs is not None:
+                    emb_map = dict(zip(stored_ids, stored_embs, strict=True))
+                    for i in missing_indices:
+                        vec = emb_map.get(fused_cands[i]["dot_number"])
+                        if vec is not None:
+                            doc_embeddings[i] = vec
+            except Exception as get_e:
+                logger.debug(f"Chroma vector backfill skipped: {get_e}")
+
+    # 4. Cross-Encoder re-ranking
+    return rerank_documents(
+        query,
+        docs,
+        metadatas,
+        top_k=k,
+        doc_embeddings=doc_embeddings,
+        query_embedding=query_vector,
+        force_cosine=force_cosine,
+    )
+
+
+def retrieve_carriers_semantic(query, k=config.SEMANTIC_RETRIEVAL_K, force_cosine=False):
     """
     Two-stage hybrid retrieval:
     1. Lexical retrieval via SQLite FTS5 (BM25)
@@ -162,58 +296,12 @@ def retrieve_carriers_semantic(query, k=config.SEMANTIC_RETRIEVAL_K):
         return ["Error: Databases not initialized. Run scripts/seed_db.py first."]
 
     try:
-        # 1. Lexical candidate retrieval
-        bm25_cands = retrieve_carriers_bm25(query, limit=25)
-
-        # 2. Dense semantic candidate retrieval
-        embed_model = get_embed_model()
-        query_vector = embed_model.encode(query, convert_to_numpy=True).tolist()
-
-        collection = get_chroma_collection()
-        total_docs = collection.count()
-        dense_cands = []
-        if total_docs > 0:
-            n_results = min(config.SEMANTIC_POOL_SIZE * 2, total_docs)
-            results = collection.query(
-                query_embeddings=[query_vector],
-                n_results=n_results,
-                include=["documents", "metadatas", "embeddings"]
-            )
-            if results and results["documents"] and results["documents"][0]:
-                embs_outer = results.get("embeddings")
-                doc_embs = (
-                    embs_outer[0]
-                    if embs_outer is not None and len(embs_outer) > 0
-                    else [None] * len(results["documents"][0])
-                )
-                for doc, meta, emb in zip(results["documents"][0], results["metadatas"][0], doc_embs):
-                    dense_cands.append({
-                        "dot_number": str(meta["dot_number"]),
-                        "carrier_name": meta.get("carrier_name", ""),
-                        "hq_state": meta.get("hq_state", ""),
-                        "safety_rating": meta.get("safety_rating", ""),
-                        "document": doc,
-                        "metadata": meta,
-                        "embedding": emb,
-                    })
-
-        # 3. Reciprocal Rank Fusion
-        fused_cands = reciprocal_rank_fusion(
-            bm25_cands, dense_cands, k=60, top_n=config.SEMANTIC_POOL_SIZE
+        ranked_results = retrieve_carriers_hybrid_ranked(
+            query, k=k, force_cosine=force_cosine, fallback_to_bm25=True
         )
-
-        if not fused_cands:
+        if not ranked_results:
             logger.warning("Hybrid retrieval returned no candidates.")
             return []
-
-        docs = [c["document"] for c in fused_cands]
-        metadatas = [c["metadata"] for c in fused_cands]
-        doc_embeddings = [c.get("embedding") for c in fused_cands]
-
-        # 4. Cross-Encoder re-ranking
-        ranked_results = rerank_documents(
-            query, docs, metadatas, top_k=k, doc_embeddings=doc_embeddings, query_embedding=query_vector
-        )
 
         logger.info(f"Hybrid retrieval complete: {len(ranked_results)} results returned for query='{query[:60]}'")
         return [r["document"] for r in ranked_results]
@@ -221,23 +309,75 @@ def retrieve_carriers_semantic(query, k=config.SEMANTIC_RETRIEVAL_K):
         logger.error(f"Hybrid retrieval error: {e}")
         return [f"Error in hybrid retrieval: {e!s}"]
 
+_SQL_QUERY_TIMEOUT_SECONDS = 2.0
+_SQL_MAX_ROWS = 25
+_SQL_PROGRESS_INTERVAL = 10000
+_ALLOWED_SQL_READ_TABLES = frozenset({
+    "carriers",
+    "carriers_fts",
+    "carriers_fts_data",
+    "carriers_fts_idx",
+    "carriers_fts_content",
+    "carriers_fts_docsize",
+    "carriers_fts_config",
+    "json_each",
+    "json_tree",
+})
+_DENIED_SQL_FUNCTIONS = frozenset({"randomblob", "zeroblob"})
+_SQLITE_RECURSIVE = getattr(sqlite3, "SQLITE_RECURSIVE", 33)
+
+
+def _readonly_sql_authorizer(action, arg1, arg2, dbname, source):
+    """Strict read-only SQLite authorizer blocking PRAGMA, ATTACH/DETACH, metadata, and blob DoS."""
+    if action in (sqlite3.SQLITE_SELECT, _SQLITE_RECURSIVE):
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_READ:
+        # Allow CTE self-references (dbname is None); allowlist schema tables and virtual tables.
+        if dbname is None and (arg2 or "") == "":
+            return sqlite3.SQLITE_OK
+        table = (arg1 or "").lower()
+        return sqlite3.SQLITE_OK if (dbname == "main" and table in _ALLOWED_SQL_READ_TABLES) else sqlite3.SQLITE_DENY
+    if action == sqlite3.SQLITE_FUNCTION:
+        func = (arg2 or "").lower()
+        return sqlite3.SQLITE_DENY if func in _DENIED_SQL_FUNCTIONS else sqlite3.SQLITE_OK
+    # FTS5 internally checks PRAGMA main.data_version during MATCH queries.
+    if (
+        action == sqlite3.SQLITE_PRAGMA
+        and (arg1 or "").lower() == "data_version"
+        and arg2 is None
+        and dbname == "main"
+    ):
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
 def query_carriers_sql(sql_query):
     if not os.path.exists(config.DB_PATH):
         return "Error: SQL database not initialized. Run scripts/seed_db.py first."
 
-    # SQLite read-only connection limits are enforced at the connection level (?mode=ro).
-    # This renders manual string/keyword matching redundant, as the engine rejects any writes or mutations.
+    # SQLite read-only connection limits are enforced at the connection level (?mode=ro)
+    # alongside a read-only authorizer and monotonic execution deadline.
 
     conn = None
     try:
-        conn = sqlite3.connect(f"file:{config.DB_PATH}?mode=ro", uri=True, timeout=30.0)
+        conn = sqlite3.connect(_ro_sqlite_uri(config.DB_PATH), uri=True, timeout=30.0)
         conn.row_factory = sqlite3.Row
+        conn.set_authorizer(_readonly_sql_authorizer)
+        deadline = time.monotonic() + _SQL_QUERY_TIMEOUT_SECONDS
+        conn.set_progress_handler(
+            lambda: 1 if time.monotonic() > deadline else 0,
+            _SQL_PROGRESS_INTERVAL,
+        )
         cursor = conn.cursor()
         cursor.execute(sql_query)
-        rows = cursor.fetchall()
+        rows = cursor.fetchmany(_SQL_MAX_ROWS + 1)
 
         if not rows:
             return "No matching records found in the SQL database."
+
+        truncated = len(rows) > _SQL_MAX_ROWS
+        if truncated:
+            rows = rows[:_SQL_MAX_ROWS]
 
         results = []
         truncate_notes = len(rows) > 3
@@ -250,15 +390,16 @@ def query_carriers_sql(sql_query):
                     v = v[:100] + "..."
                 # Pretty-print JSON array columns (service_regions, equipment_types, cargo_specializations)
                 elif isinstance(v, str) and v.startswith("["):
-                    try:
+                    with contextlib.suppress(json.JSONDecodeError, TypeError):
                         v = ", ".join(json.loads(v))
-                    except (json.JSONDecodeError, TypeError):
-                        pass
                 fields.append(f"{k.replace('_', ' ').title()}: {v}")
             results.append("\n".join(fields))
 
         logger.info(f"SQL query returned {len(rows)} rows.")
-        return "\n\n---\n\n".join(results)
+        output = "\n\n---\n\n".join(results)
+        if truncated:
+            output += f"\n\n... [Results truncated to {_SQL_MAX_ROWS} rows]"
+        return output
     except Exception as e:
         logger.error(f"SQL query error: {e} | Query: {sql_query}")
         return f"SQLite Error: {e!s}\nEnsure you are querying columns from the 'carriers' table: id, carrier_name, dot_number, mc_number, hq_state, service_regions, equipment_types, cargo_specializations, safety_rating, years_operating, contact_email, notes."

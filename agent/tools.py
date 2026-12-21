@@ -12,8 +12,35 @@ from rag.retriever import (
     query_carriers_sql,
     retrieve_carriers_semantic,
 )
+from utils.security import _redact_secrets
 
 logger = logging.getLogger(__name__)
+
+_FREIGHT_EXCEPTIONS = {
+    "insulation": 150,
+    "bulk mail": 70,
+    "raw mail": 70,
+    "ping pong balls": 500,
+    "plastic cups": 250,
+}
+_FREIGHT_NEGATIONS = frozenset({"no", "not", "non", "without", "except", "free"})
+_EXCEPTION_PATTERNS = tuple(
+    (keyword, ex_class, re.compile(rf"\b{re.escape(keyword)}\b"))
+    for keyword, ex_class in _FREIGHT_EXCEPTIONS.items()
+)
+_NON_WORD_RE = re.compile(r"[^\w]")
+_AND_SEP_RE = re.compile(r"\s+AND\s+", re.IGNORECASE)
+_TRAILING_CLAUSE_RE = re.compile(r"(ORDER\s+BY|GROUP\s+BY|LIMIT)\b", re.IGNORECASE)
+_OR_KW_RE = re.compile(r"OR\b", re.IGNORECASE)
+_SET_OP_RE = re.compile(r"(UNION|INTERSECT|EXCEPT)\b", re.IGNORECASE)
+_PROTECTED_COND_RE = re.compile(
+    r"\b(safety_rating|hazardous\s+materials|hazmat|class\s+[389]|spill\s+kits)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_protected_condition(cond: str) -> bool:
+    return bool(_PROTECTED_COND_RE.search(cond))
 
 @tool
 def carrier_semantic_search(query: str) -> str:
@@ -61,19 +88,18 @@ def _split_sql_and_conditions(where_clause: str) -> list[str]:
                 current.append(where_clause[i:i+7])
                 i += 7
             else:
-                and_match = re.match(r'^\s+AND\s+', where_clause[i:], re.IGNORECASE)
+                and_match = _AND_SEP_RE.match(where_clause, i)
                 if and_match:
-                    match_len = and_match.end()
                     if between_pending:
                         between_pending = False
-                        current.append(where_clause[i:i+match_len])
-                        i += match_len
+                        current.append(where_clause[i:and_match.end()])
+                        i = and_match.end()
                     else:
                         part_str = "".join(current).strip()
                         if part_str:
                             parts.append(part_str)
                         current = []
-                        i += match_len
+                        i = and_match.end()
                 else:
                     current.append(ch)
                     i += 1
@@ -143,8 +169,7 @@ def _strip_trailing_sql_clauses(where_clause: str) -> tuple[str, str]:
             paren_depth = max(0, paren_depth - 1)
             i += 1
         elif not in_quotes and paren_depth == 0:
-            remainder = where_clause[i:]
-            match = re.match(r'^(ORDER\s+BY|GROUP\s+BY|LIMIT)\b', remainder, re.IGNORECASE)
+            match = _TRAILING_CLAUSE_RE.match(where_clause, i)
             if match and (i == 0 or where_clause[i-1].isspace()):
                 split_pos = i
                 trailing = where_clause[i:].strip()
@@ -211,8 +236,45 @@ def _has_top_level_or(where_clause: str) -> bool:
             i += 1
         elif not in_quotes and paren_depth == 0:
             if (
-                re.match(r"^OR\b", where_clause[i:], re.IGNORECASE)
+                _OR_KW_RE.match(where_clause, i)
                 and (i == 0 or not where_clause[i - 1].isalnum())
+            ):
+                return True
+            i += 1
+        else:
+            i += 1
+    return False
+
+
+def _has_top_level_set_operator(sql: str) -> bool:
+    """Return True if a top-level UNION, INTERSECT, or EXCEPT exists outside quotes, comments, and parens."""
+    cleaned = _strip_sql_comments(sql)
+    in_quote = None
+    paren_depth = 0
+    n = len(cleaned)
+    i = 0
+    while i < n:
+        ch = cleaned[i]
+        if in_quote is not None:
+            if ch == in_quote:
+                if i + 1 < n and cleaned[i + 1] == in_quote:
+                    i += 2
+                    continue
+                in_quote = None
+            i += 1
+        elif ch in ("'", '"'):
+            in_quote = ch
+            i += 1
+        elif ch == "(":
+            paren_depth += 1
+            i += 1
+        elif ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+            i += 1
+        elif paren_depth == 0:
+            if (
+                _SET_OP_RE.match(cleaned, i)
+                and (i == 0 or not (cleaned[i - 1].isalnum() or cleaned[i - 1] == "_"))
             ):
                 return True
             i += 1
@@ -258,12 +320,12 @@ def carrier_sql_query(query: str) -> str:
     
     # Enforce an upper bound of 25 rows via subquery wrapping
     # Guarantees limit enforcement regardless of inner clauses, aliases, or string content
-    wrapped_query = f"SELECT * FROM ({clean}) AS _bounded_carriers LIMIT 25"
+    wrapped_query = f"SELECT * FROM ({clean}) AS _bounded_carriers LIMIT 25"  # noqa: S608 — validated SELECT/WITH, executed via ?mode=ro + SQLite authorizer
 
     res = query_carriers_sql(wrapped_query)
     if res == "No matching records found in the SQL database.":
-        # Check if query had multiple AND clauses in top-level WHERE
-        w_start, w_end = _find_top_level_where(clean)
+        # Check if query had multiple AND clauses in top-level WHERE (skip compound queries)
+        w_start, w_end = (-1, -1) if _has_top_level_set_operator(clean) else _find_top_level_where(clean)
         if w_start >= 0:
             where_clause = clean[w_end:].strip()
             where_conditions, trailing = _strip_trailing_sql_clauses(where_clause)
@@ -271,11 +333,7 @@ def carrier_sql_query(query: str) -> str:
                 and_parts = _split_sql_and_conditions(where_conditions)
 
                 # Safety and compliance constraints must NEVER be dropped during zero-row relaxation
-                is_protected_cond = lambda p: bool(re.search(
-                    r'\b(safety_rating|hazardous\s+materials|hazmat|class\s+[389]|spill\s+kits)\b',
-                    p, re.IGNORECASE
-                ))
-                relaxable_indices = [i for i, p in enumerate(and_parts) if not is_protected_cond(p)]
+                relaxable_indices = [i for i, p in enumerate(and_parts) if not _is_protected_condition(p)]
 
                 if len(relaxable_indices) >= 1 and len(and_parts) > 1:
                     # Drop the last non-compliance condition while strictly preserving safety/hazmat constraints
@@ -286,7 +344,7 @@ def carrier_sql_query(query: str) -> str:
                     prefix = clean[:w_start].strip()
                     suffix = f" {trailing}" if trailing else ""
                     relaxed_sql = f"{prefix} WHERE {relaxed_where}{suffix}"
-                    relaxed_wrapped = f"SELECT * FROM ({relaxed_sql}) AS _bounded_carriers LIMIT 5"
+                    relaxed_wrapped = f"SELECT * FROM ({relaxed_sql}) AS _bounded_carriers LIMIT 5"  # noqa: S608 — validated SELECT/WITH, executed via ?mode=ro + SQLite authorizer
                     relaxed_res = query_carriers_sql(relaxed_wrapped)
                     if relaxed_res and not relaxed_res.startswith("No matching") and not relaxed_res.startswith("SQLite Error"):
                         return (
@@ -311,7 +369,7 @@ def web_search(query: str) -> str:
         try:
             from tavily import TavilyClient
             tavily = TavilyClient(api_key=config.TAVILY_API_KEY)
-            response = tavily.search(query=query, max_results=3, search_depth="basic")
+            response = tavily.search(query=query, max_results=3, search_depth="basic", timeout=10)
             tavily_results = response.get("results", [])
             if tavily_results:
                 formatted = []
@@ -326,7 +384,7 @@ def web_search(query: str) -> str:
 
     try:
         results = []
-        with DDGS() as ddgs:
+        with DDGS(timeout=10) as ddgs:
             try:
                 results = list(ddgs.text(query, max_results=3))
             except Exception as e:
@@ -355,32 +413,26 @@ def freight_class_calculator(weight_lbs: float, length_in: float, width_in: floa
     Maps density (lbs/cubic foot) to standard NMFC class, or resolves fixed class exceptions (e.g. insulation).
     """
     for val in (weight_lbs, length_in, width_in, height_in):
-        if not isinstance(val, (int, float)) or math.isnan(val) or math.isinf(val) or val <= 0:
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
             return "Error: All inputs (weight, length, width, height) must be positive, finite numerical values greater than zero."
         
     cubic_inches = length_in * width_in * height_in
     cubic_feet = cubic_inches / 1728.0
+    if not math.isfinite(cubic_feet) or cubic_feet <= 0:
+        return "Error: Computed shipment volume must be a positive, finite numerical value."
     density = weight_lbs / cubic_feet
-    
-    # LTL Exceptions Check
-    exceptions = {
-        "insulation": 150,
-        "bulk mail": 70,
-        "raw mail": 70,
-        "ping pong balls": 500,
-        "plastic cups": 250
-    }
+    if not math.isfinite(density) or density <= 0:
+        return "Error: Computed shipment density must be a positive, finite numerical value."
     
     applied_exception = None
     if cargo_description:
         desc_lower = cargo_description.lower()
-        negations = {"no", "not", "non", "without", "except", "free"}
-        for keyword, ex_class in exceptions.items():
-            for m in re.finditer(rf'\b{re.escape(keyword)}\b', desc_lower):
+        for keyword, ex_class, pattern in _EXCEPTION_PATTERNS:
+            for m in pattern.finditer(desc_lower):
                 preceding = desc_lower[:m.start()].rstrip()
-                preceding_words = [re.sub(r'[^\w]', '', w) for w in preceding.split()]
+                preceding_words = [_NON_WORD_RE.sub("", w) for w in preceding.split()]
                 recent_words = set(preceding_words[-3:]) if preceding_words else set()
-                if not (recent_words & negations):
+                if not (recent_words & _FREIGHT_NEGATIONS):
                     applied_exception = (keyword, ex_class)
                     break
             if applied_exception:
@@ -462,8 +514,10 @@ def check_fmcsa_authority(dot_number: str) -> str:
             import json
             import urllib.request
             url = f"https://mobile.fmcsa.dot.gov/qc/services/carriers/{clean_dot}?webKey={fmcsa_key}"
+            if not url.startswith("https://"):
+                raise ValueError("FMCSA endpoint must use HTTPS.")
             req = urllib.request.Request(url, headers={"User-Agent": "FreightIQ/1.0", "Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=3.0) as resp:
+            with urllib.request.urlopen(req, timeout=3.0) as resp:  # noqa: S310 — scheme explicitly restricted to https:// above
                 data = json.loads(resp.read().decode("utf-8"))
                 carrier_data = data.get("content", {}).get("carrier", {})
                 if carrier_data:
@@ -494,7 +548,7 @@ def check_fmcsa_authority(dot_number: str) -> str:
                         f"FreightIQ Verification: {verif_status}{name_discrepancy}"
                     )
         except Exception as e:
-            safe_err = str(e).replace(fmcsa_key, "[REDACTED]") if fmcsa_key else str(e)
+            safe_err = _redact_secrets(str(e), [fmcsa_key])
             logger.debug(f"Live FMCSA request fallback: {safe_err}")
 
     # 3. Fallback to local verified database record
@@ -532,13 +586,12 @@ def check_fmcsa_authority(dot_number: str) -> str:
             f"Environment Note: Simulated demonstration carrier record. Live production verification requires external FMCSA credentials.\n"
             f"FreightIQ Verification: {verif_status}"
         )
-    else:
-        return (
-            f"=== FMCSA VERIFICATION FOR USDOT #{clean_dot} ===\n"
-            f"Verification Status: UNVERIFIED / RECORD NOT FOUND\n"
-            f"Details: USDOT #{clean_dot} was not found in local verified carrier records, "
-            f"and the external FMCSA registry service is currently unreachable.\n"
-            f"FreightIQ Verification: UNVERIFIED (Verify operating authority directly on safer.fmcsa.dot.gov before dispatch)"
-        )
+    return (
+        f"=== FMCSA VERIFICATION FOR USDOT #{clean_dot} ===\n"
+        f"Verification Status: UNVERIFIED / RECORD NOT FOUND\n"
+        f"Details: USDOT #{clean_dot} was not found in local verified carrier records, "
+        f"and the external FMCSA registry service is currently unreachable.\n"
+        f"FreightIQ Verification: UNVERIFIED (Verify operating authority directly on safer.fmcsa.dot.gov before dispatch)"
+    )
 
 tools = [carrier_semantic_search, carrier_sql_query, web_search, freight_class_calculator, check_fmcsa_authority]

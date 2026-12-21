@@ -1,3 +1,4 @@
+import contextlib
 import os
 import sqlite3
 import sys
@@ -9,12 +10,18 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
 from rag.reranker import get_embed_model, rerank_documents
 from rag.retriever import (
+    _fetch_dense_candidates,
+    _ro_sqlite_uri,
     get_chroma_collection,
     reciprocal_rank_fusion,
     retrieve_carriers_bm25,
+    retrieve_carriers_hybrid_ranked,
 )
 
 # Ground truth test cases: (category, query, SQL query used to resolve targets dynamically)
+ORACLE_BASELINE_NAME = "SQLite Exact Query"
+ORACLE_STRATEGIES = frozenset({ORACLE_BASELINE_NAME})
+
 EVAL_CASES = [
     # --- Category 1: Structured Queries (20 cases) ---
     {
@@ -326,28 +333,34 @@ EVAL_CASES = [
 def resolve_ground_truth_targets():
     db_path = config.DB_PATH
     if not os.path.exists(db_path):
-        print("Warning: carriers.db not found. Run scripts/seed_db.py first.")
-        return
-    with sqlite3.connect(db_path) as conn:
+        raise FileNotFoundError(f"carriers.db not found at {db_path}. Run scripts/seed_db.py first.")
+    with contextlib.closing(sqlite3.connect(_ro_sqlite_uri(db_path), uri=True)) as conn:
         cursor = conn.cursor()
         for case in EVAL_CASES:
             try:
                 cursor.execute(case["sql"])
                 rows = cursor.fetchall()
-                case["targets"] = [str(row[0]) for row in rows]
             except Exception as e:
-                print(f"Error resolving target for query '{case['query']}': {e}")
-                case["targets"] = []
+                raise ValueError(f"Error resolving target for query '{case['query']}': {e}") from e
+            targets = [str(row[0]) for row in rows]
+            if not targets:
+                raise ValueError(f"Empty ground-truth targets for query '{case['query']}'")
+            case["targets"] = targets
 
-def run_sqlite_retrieval(sql):
+def run_sqlite_retrieval(sql, conn=None):
+    """Oracle / upper-bound baseline executing ground-truth case['sql'] directly.
+
+    Does NOT evaluate NL-to-SQL generation or agent/tools.py::carrier_sql_query.
+    """
     db_path = config.DB_PATH
     if not os.path.exists(db_path):
         return []
     try:
-        with sqlite3.connect(db_path) as conn:
-            cursor = conn.cursor()
-            cursor.execute(sql)
-            rows = cursor.fetchall()
+        if conn is not None:
+            rows = conn.execute(sql).fetchall()
+            return [str(row[0]) for row in rows]
+        with contextlib.closing(sqlite3.connect(_ro_sqlite_uri(db_path), uri=True)) as own_conn:
+            rows = own_conn.execute(sql).fetchall()
             return [str(row[0]) for row in rows]
     except Exception as e:
         print(f"SQL execution error in evaluation: {e}")
@@ -371,53 +384,7 @@ def run_bm25_search(query, k=5):
     return [c["dot_number"] for c in candidates]
 
 def run_reranked_hybrid_search(query, k=5, force_cosine=False):
-    bm25_cands = retrieve_carriers_bm25(query, limit=25)
-    
-    collection = get_chroma_collection()
-    embed_model = get_embed_model()
-    query_vector = embed_model.encode(query, convert_to_numpy=True).tolist()
-    
-    total_docs = collection.count()
-    dense_cands = []
-    if total_docs > 0:
-        results = collection.query(
-            query_embeddings=[query_vector],
-            n_results=min(config.SEMANTIC_POOL_SIZE * 2, total_docs),
-            include=["documents", "metadatas", "embeddings"]
-        )
-        if results and results["documents"] and results["documents"][0]:
-            embs_outer = results.get("embeddings")
-            doc_embs = (
-                embs_outer[0]
-                if embs_outer is not None and len(embs_outer) > 0
-                else [None] * len(results["documents"][0])
-            )
-            for doc, meta, emb in zip(results["documents"][0], results["metadatas"][0], doc_embs):
-                dense_cands.append({
-                    "dot_number": str(meta["dot_number"]),
-                    "carrier_name": meta.get("carrier_name", ""),
-                    "hq_state": meta.get("hq_state", ""),
-                    "safety_rating": meta.get("safety_rating", ""),
-                    "document": doc,
-                    "metadata": meta,
-                    "embedding": emb,
-                })
-                
-    fused = reciprocal_rank_fusion(bm25_cands, dense_cands, k=60, top_n=config.SEMANTIC_POOL_SIZE)
-    if not fused:
-        return []
-        
-    docs = [c["document"] for c in fused]
-    metadatas = [c["metadata"] for c in fused]
-    doc_embeddings = [c.get("embedding") for c in fused]
-    
-    ranked = rerank_documents(
-        query, docs, metadatas, top_k=k,
-        doc_embeddings=doc_embeddings,
-        query_embedding=query_vector,
-        force_cosine=force_cosine
-    )
-        
+    ranked = retrieve_carriers_hybrid_ranked(query, k=k, force_cosine=force_cosine)
     return [str(r["metadata"]["dot_number"]) for r in ranked]
 
 def calculate_metrics(retrieved_list, targets):
@@ -426,7 +393,7 @@ def calculate_metrics(retrieved_list, targets):
     Hit@k evaluates whether at least one qualified carrier appears in the top-k results.
     """
     if not targets:
-        return 0.0, 0.0, 0.0, 0.0
+        raise ValueError("Ground-truth targets must be non-empty.")
     hit_1 = 1.0 if any(t in retrieved_list[:1] for t in targets) else 0.0
     hit_3 = 1.0 if any(t in retrieved_list[:3] for t in targets) else 0.0
     hit_5 = 1.0 if any(t in retrieved_list[:5] for t in targets) else 0.0
@@ -439,20 +406,42 @@ def calculate_metrics(retrieved_list, targets):
             
     return hit_1, hit_3, hit_5, mrr
 
-def main():
+def parse_args(argv=None):
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Run FreightIQ retrieval benchmark evaluation.")
+    parser.add_argument(
+        "--write",
+        action="store_true",
+        help="Overwrite tracked data/benchmark_results.json with benchmark results.",
+    )
+    parser.add_argument(
+        "--output",
+        type=str,
+        default=None,
+        help="Write benchmark results JSON to a custom path (does not modify data/benchmark_results.json).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
     import json
+
+    args = parse_args(argv)
     print("=== RETRIEVAL BENCHMARK EVALUATION ===")
     
     # Dynamically resolve ground-truth targets from DB first
     resolve_ground_truth_targets()
     
     strategies = {
-        "SQLite Exact Query": lambda case: run_sqlite_retrieval(case["sql"]),
+        # Oracle / upper-bound baseline only: executes case["sql"] directly (not NL-to-SQL / carrier_sql_query).
+        ORACLE_BASELINE_NAME: lambda case: run_sqlite_retrieval(case["sql"]),
         "ChromaDB Base Vector": lambda case: run_chroma_vector_search(case["query"]),
         "FTS5 Lexical Search (BM25)": lambda case: run_bm25_search(case["query"]),
         "Reranked Search (Cosine)": lambda case: run_reranked_hybrid_search(case["query"], force_cosine=True),
         "Reranked Hybrid (Cross-Encoder)": lambda case: run_reranked_hybrid_search(case["query"], force_cosine=False)
     }
+    non_oracle_names = [name for name in strategies if name not in ORACLE_STRATEGIES]
     
     results = {}
     category_results = {}
@@ -469,40 +458,103 @@ def main():
         except Exception as warm_e:
             print(f"  [WARN] Warmup failed for {name}: {warm_e}")
         
-    for case in EVAL_CASES:
-        cat = case.get("category", "General")
-        if cat not in category_results:
-            category_results[cat] = {name: {"h@1": [], "h@3": [], "h@5": [], "mrr": [], "latency_ms": []} for name in strategies}
+    with contextlib.closing(sqlite3.connect(_ro_sqlite_uri(config.DB_PATH), uri=True)) as eval_conn:
+        embed_model = get_embed_model()
+        collection = get_chroma_collection()
+        for case in EVAL_CASES:
+            cat = case.get("category", "General")
+            if cat not in category_results:
+                category_results[cat] = {name: {"h@1": [], "h@3": [], "h@5": [], "mrr": [], "latency_ms": []} for name in strategies}
 
-        print(f"\nEvaluating [{cat}] Query: '{case['query']}'")
-        for name, search_fn in strategies.items():
-            _t0 = perf_counter()
-            retrieved = search_fn(case)
-            _elapsed_ms = (perf_counter() - _t0) * 1000.0
-            h1, h3, h5, mrr = calculate_metrics(retrieved, case.get("targets", []))
-            
-            results[name]["h@1"].append(h1)
-            results[name]["h@3"].append(h3)
-            results[name]["h@5"].append(h5)
-            results[name]["mrr"].append(mrr)
-            results[name]["latency_ms"].append(_elapsed_ms)
+            query_text = case["query"]
+            print(f"\nEvaluating [{cat}] Query: '{query_text}'")
 
-            category_results[cat][name]["h@1"].append(h1)
-            category_results[cat][name]["h@3"].append(h3)
-            category_results[cat][name]["h@5"].append(h5)
-            category_results[cat][name]["mrr"].append(mrr)
-            category_results[cat][name]["latency_ms"].append(_elapsed_ms)
+            # Compute shared BM25 + dense + RRF pool once per query to eliminate 3x redundant passes.
+            t_sql = perf_counter()
+            sql_hits = run_sqlite_retrieval(case["sql"], conn=eval_conn)
+            sql_ms = (perf_counter() - t_sql) * 1000.0
+
+            t_bm25 = perf_counter()
+            bm25_cands = retrieve_carriers_bm25(query_text, limit=25)
+            bm25_ms = (perf_counter() - t_bm25) * 1000.0
+            bm25_hits = [c["dot_number"] for c in bm25_cands[:5]]
+
+            t_dense = perf_counter()
+            query_vector = embed_model.encode(query_text, convert_to_numpy=True).tolist()
+            dense_cands = _fetch_dense_candidates(query_vector)
+            dense_ms = (perf_counter() - t_dense) * 1000.0
+            dense_hits = [str(c["metadata"]["dot_number"]) for c in dense_cands[:5]]
+
+            fused_cands = reciprocal_rank_fusion(bm25_cands, dense_cands, k=60, top_n=config.SEMANTIC_POOL_SIZE)
+            docs = [c["document"] for c in fused_cands]
+            metas = [c["metadata"] for c in fused_cands]
+            doc_embs = [c.get("embedding") for c in fused_cands]
+            base_hybrid_ms = bm25_ms + dense_ms
+
+            # Backfill BM25-only vectors from ChromaDB once for fair cosine-fallback timing.
+            cosine_embs = list(doc_embs)
+            missing_idx = [i for i, emb in enumerate(cosine_embs) if emb is None]
+            t_cos_extra = perf_counter()
+            if missing_idx:
+                missing_ids = [fused_cands[i]["dot_number"] for i in missing_idx]
+                stored = collection.get(ids=missing_ids, include=["embeddings"])
+                stored_ids = stored.get("ids") or []
+                stored_embs = stored.get("embeddings")
+                if stored_ids and stored_embs is not None:
+                    emb_map = dict(zip(stored_ids, stored_embs, strict=True))
+                    for i in missing_idx:
+                        vec = emb_map.get(fused_cands[i]["dot_number"])
+                        if vec is not None:
+                            cosine_embs[i] = vec
+            cosine_ranked = rerank_documents(
+                query_text, docs, metas, top_k=5,
+                doc_embeddings=cosine_embs, query_embedding=query_vector, force_cosine=True,
+            )
+            cosine_ms = base_hybrid_ms + (perf_counter() - t_cos_extra) * 1000.0
+            cosine_hits = [str(r["metadata"]["dot_number"]) for r in cosine_ranked]
+
+            t_ce = perf_counter()
+            ce_ranked = rerank_documents(
+                query_text, docs, metas, top_k=5,
+                doc_embeddings=doc_embs, query_embedding=query_vector, force_cosine=False,
+            )
+            ce_ms = base_hybrid_ms + (perf_counter() - t_ce) * 1000.0
+            ce_hits = [str(r["metadata"]["dot_number"]) for r in ce_ranked]
+
+            strategy_outputs = {
+                ORACLE_BASELINE_NAME: (sql_hits, sql_ms),
+                "ChromaDB Base Vector": (dense_hits, dense_ms),
+                "FTS5 Lexical Search (BM25)": (bm25_hits, bm25_ms),
+                "Reranked Search (Cosine)": (cosine_hits, cosine_ms),
+                "Reranked Hybrid (Cross-Encoder)": (ce_hits, ce_ms),
+            }
+            for name, (retrieved, _elapsed_ms) in strategy_outputs.items():
+                h1, h3, h5, mrr = calculate_metrics(retrieved, case.get("targets", []))
+
+                results[name]["h@1"].append(h1)
+                results[name]["h@3"].append(h3)
+                results[name]["h@5"].append(h5)
+                results[name]["mrr"].append(mrr)
+                results[name]["latency_ms"].append(_elapsed_ms)
+
+                category_results[cat][name]["h@1"].append(h1)
+                category_results[cat][name]["h@3"].append(h3)
+                category_results[cat][name]["h@5"].append(h5)
+                category_results[cat][name]["mrr"].append(mrr)
+                category_results[cat][name]["latency_ms"].append(_elapsed_ms)
+
+                display_name = f"{name} [oracle]" if name in ORACLE_STRATEGIES else name
+                print(f"  - {display_name:<41} | Targets: {len(case.get('targets', [])):<3} | Retrieved: {len(retrieved):<2} | Hit@5: {h5:.1f} | MRR: {mrr:.3f}")
             
-            print(f"  - {name:<32} | Targets: {len(case.get('targets', [])):<3} | Retrieved: {len(retrieved):<2} | Hit@5: {h5:.1f} | MRR: {mrr:.3f}")
-            
-    # Print Per-Category Breakdown Tables
+    # Print Per-Category Breakdown Tables (non-oracle strategies only)
     category_summary = {}
     for cat, cat_metrics in category_results.items():
-        print(f"\n\n=== CATEGORY SUMMARY: {cat.upper()} ({len(cat_metrics[next(iter(strategies))]['h@1'])} queries) ===")
+        print(f"\n\n=== CATEGORY SUMMARY: {cat.upper()} (non-oracle strategies, {len(cat_metrics[non_oracle_names[0]]['h@1'])} queries) ===")
         print(f"| {'Strategy':<32} | {'Hit@1':<10} | {'Hit@3':<10} | {'Hit@5':<10} | {'MRR':<8} | {'Latency (ms)':<12} |")
         print(f"| {'-'*32} | {'-'*10} | {'-'*10} | {'-'*10} | {'-'*8} | {'-'*12} |")
         category_summary[cat] = {}
-        for name, metrics in cat_metrics.items():
+        for name in non_oracle_names:
+            metrics = cat_metrics[name]
             if not metrics["h@1"]:
                 continue
             avg_h1 = sum(metrics["h@1"]) / len(metrics["h@1"])
@@ -517,11 +569,7 @@ def main():
             }
             print(f"| {name:<32} | {avg_h1:<10.3f} | {avg_h3:<10.3f} | {avg_h5:<10.3f} | {avg_mrr:<8.3f} | {avg_lat:<12.2f} |")
 
-    # Print Overall Summary Table
-    print(f"\n\n=== OVERALL RETRIEVAL METRICS SUMMARY ({len(EVAL_CASES)} queries) ===")
-    print(f"| {'Strategy':<32} | {'Hit@1':<10} | {'Hit@3':<10} | {'Hit@5':<10} | {'MRR':<8} | {'Latency (ms)':<12} |")
-    print(f"| {'-'*32} | {'-'*10} | {'-'*10} | {'-'*10} | {'-'*8} | {'-'*12} |")
-    
+    # Compute overall summary metrics (retain oracle key in JSON for chart compatibility)
     overall_summary = {}
     for name, metrics in results.items():
         if not metrics["h@1"]:
@@ -536,28 +584,55 @@ def main():
             "hit@5": round(avg_h5, 3), "mrr": round(avg_mrr, 3),
             "latency_ms": round(avg_lat, 2)
         }
-        print(f"| {name:<32} | {avg_h1:<10.3f} | {avg_h3:<10.3f} | {avg_h5:<10.3f} | {avg_mrr:<8.3f} | {avg_lat:<12.2f} |")
+
+    # Print Overall Summary Table (non-oracle strategies only)
+    print(f"\n\n=== OVERALL RETRIEVAL METRICS SUMMARY (non-oracle strategies, {len(EVAL_CASES)} queries) ===")
+    print(f"| {'Strategy':<32} | {'Hit@1':<10} | {'Hit@3':<10} | {'Hit@5':<10} | {'MRR':<8} | {'Latency (ms)':<12} |")
+    print(f"| {'-'*32} | {'-'*10} | {'-'*10} | {'-'*10} | {'-'*8} | {'-'*12} |")
+    for name in non_oracle_names:
+        if name not in overall_summary:
+            continue
+        s = overall_summary[name]
+        print(f"| {name:<32} | {s['hit@1']:<10.3f} | {s['hit@3']:<10.3f} | {s['hit@5']:<10.3f} | {s['mrr']:<8.3f} | {s['latency_ms']:<12.2f} |")
+
+    # Print Oracle / Upper-Bound Baseline separately
+    print("\n=== ORACLE / UPPER-BOUND BASELINE (NOT NL-to-SQL / carrier_sql_query) ===")
+    print(f"| {'Strategy':<41} | {'Hit@1':<10} | {'Hit@3':<10} | {'Hit@5':<10} | {'MRR':<8} | {'Latency (ms)':<12} |")
+    print(f"| {'-'*41} | {'-'*10} | {'-'*10} | {'-'*10} | {'-'*8} | {'-'*12} |")
+    for name in ORACLE_STRATEGIES:
+        if name not in overall_summary:
+            continue
+        s = overall_summary[name]
+        label = f"{name} [oracle]"
+        print(f"| {label:<41} | {s['hit@1']:<10.3f} | {s['hit@3']:<10.3f} | {s['hit@5']:<10.3f} | {s['mrr']:<8.3f} | {s['latency_ms']:<12.2f} |")
         
     print("\nNote: Hit@k (Success@k) measures whether >=1 valid carrier is discovered in top-k.")
+    print(f"Note: '{ORACLE_BASELINE_NAME}' runs ground-truth case['sql'] as an oracle / upper-bound baseline only; it is excluded from non-oracle category ranking comparisons.")
     
-    # Export dynamic results payload for chart generation and CI verification
+    # Export dynamic results payload only when explicitly requested via --write or --output
     benchmark_payload = {
         "overall": overall_summary,
         "categories": category_summary,
+        "oracle_strategies": sorted(ORACLE_STRATEGIES),
         "total_queries": len(EVAL_CASES)
     }
-    benchmark_export_path = os.path.join(config.DATA_DIR, "benchmark_results.json")
-    try:
-        os.makedirs(os.path.dirname(benchmark_export_path), exist_ok=True)
-        with open(benchmark_export_path, "w", encoding="utf-8") as f:
-            json.dump(benchmark_payload, f, indent=2)
-        print(f"[OK] Exported benchmark results to {benchmark_export_path}")
-    except Exception as e:
-        print(f"[WARNING] Failed to export benchmark results JSON: {e}")
+    benchmark_export_path = args.output or (
+        os.path.join(config.DATA_DIR, "benchmark_results.json") if args.write else None
+    )
+    if benchmark_export_path:
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(benchmark_export_path)), exist_ok=True)
+            with open(benchmark_export_path, "w", encoding="utf-8") as f:
+                json.dump(benchmark_payload, f, indent=2)
+            print(f"[OK] Exported benchmark results to {benchmark_export_path}")
+        except Exception as e:
+            print(f"[WARNING] Failed to export benchmark results JSON: {e}")
+    else:
+        print("[INFO] Skipped writing data/benchmark_results.json (pass --write to update it or --output <path>).")
 
     # Enforce quality gate assertions
-    sqlite_h1 = overall_summary["SQLite Exact Query"]["hit@1"]
-    assert sqlite_h1 >= 0.98, f"SQLite Exact Query Hit@1 regression: {sqlite_h1:.3f}"
+    sqlite_h1 = overall_summary[ORACLE_BASELINE_NAME]["hit@1"]
+    assert sqlite_h1 >= 0.98, f"{ORACLE_BASELINE_NAME} (oracle baseline) Hit@1 regression: {sqlite_h1:.3f}"
 
     hybrid_h1 = overall_summary["Reranked Hybrid (Cross-Encoder)"]["hit@1"]
     assert hybrid_h1 >= 0.65, f"Cross-Encoder Hit@1 regression: {hybrid_h1:.3f}"

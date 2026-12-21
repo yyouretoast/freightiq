@@ -19,11 +19,6 @@ header[data-testid="stHeader"] {
     border-bottom: 1px solid rgba(0, 212, 255, 0.12);
     margin-bottom: 24px;
 }
-.fiq-logo {
-    font-size: 2.4rem;
-    line-height: 1;
-    filter: drop-shadow(0 0 12px rgba(0, 212, 255, 0.6));
-}
 .fiq-title {
     font-size: 1.9rem;
     font-weight: 700;
@@ -205,11 +200,6 @@ header[data-testid="stHeader"] {
     background: rgba(0, 255, 136, 0.12);
     color: #00ff88;
     border: 1px solid rgba(0, 255, 136, 0.25);
-}
-.status-warning {
-    background: rgba(255, 165, 0, 0.12);
-    color: #ffa500;
-    border: 1px solid rgba(255, 165, 0, 0.25);
 }
 .status-err {
     background: rgba(255, 80, 80, 0.12);
