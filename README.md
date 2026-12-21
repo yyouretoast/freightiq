@@ -129,7 +129,7 @@ flowchart TD
         • all-MiniLM-L6-v2 embeddings")]
 
         Reranker["Cross-Encoder Reranker
-        • ms-marco-MiniLM-L-6-v2
+        • Xenova/ms-marco-MiniLM-L-6-v2 (ONNX)
         • Cosine fallback"]
 
         FMCSA_API["FMCSA QCMobile API
@@ -252,17 +252,17 @@ Evaluated against 500 commercial carrier profiles using 60 test queries in `test
 
 | Failure Mode | Control | Implementation |
 | :--- | :--- | :--- |
-| **SQL Mutation / Data Corruption** | Engine-level read-only URI + prefix gate | `file:DB?mode=ro`; queries must start with `SELECT` or `WITH`; comments stripped |
+| **SQL Mutation / Data Corruption** | Engine-level read-only URI + authorizer + timeout | Percent-encoded `file:DB?mode=ro`; `set_authorizer` blocks `PRAGMA`/`ATTACH`/blob DoS; 2.0s `set_progress_handler` deadline; `fetchmany()` cap; `SELECT`/`WITH` only |
 | **FTS5 Syntax Crash on Special Characters** | Tokenizer & query sanitizer | `sanitize_fts5_query()` strips punctuation/stop words while preserving single-digit Hazmat codes |
 | **Tool Loops & Thrashing** | Turn-scoped loop breaker | Detects duplicate consecutive calls and alternating ping-pong cycles ($A \to B \to A$); forces synthesis |
 | **Context Window Exhaustion** | History sliding window & turn alignment | Truncates context to last 8 messages while walking back to ensure valid conversation turns |
 | **Payload Bloat & SQL Truncation** | Tool output length bounding | Bounded at 12,000 characters with row-aware notes truncation (cleanly accommodates up to 25 candidate rows) |
 | **API Socket Hang / Network Freeze** | Client-level request timeout | Enforced 30.0s hard socket timeout on `ChatGroq` and `ChatOpenAI` constructors |
 | **Groq 429 Daily Quota Exhaustion** | Sibling model failover + cooldown | Automatically switches active inference between `qwen3.8-27b` and `gpt-oss-120b` with 5-minute self-healing recovery |
-| **Zero-Row Relational Miss** | Constraint relaxation | Drops the last non-compliance `WHERE` constraint; strictly preserves safety ratings and hazmat cargo filters |
+| **Zero-Row Relational Miss** | Constraint relaxation | Drops the last non-compliance `WHERE` constraint; strictly preserves safety/hazmat filters and skips compound `UNION`/`INTERSECT`/`EXCEPT` queries |
 | **Prompt Injection / Jailbreak** | Grounding prompt & safety refusal | Rejects system prompt leaks; refuses hazardous cargo override directives |
 | **Search API Unavailability** | Provider fallback | Tavily fails over to DuckDuckGo (`ddgs`) without throwing unhandled exceptions |
-| **Cross-Encoder Weights Missing** | Metric fallback & failure cache | Dense cosine score calculation (vectorized NumPy scoring over dense vectors) with `_CROSS_ENCODER_FAILED` fail-fast memory caching |
+| **Cross-Encoder Weights Missing** | Metric fallback & cooldown retry | Dense cosine score calculation (vectorized NumPy scoring over dense vectors) with `_CROSS_ENCODER_FAILED_AT` 300s retry cooldown |
 | **Database Concurrency & Drift** | SQLite WAL mode + FTS5 triggers | Real-time index sync triggers (`carriers_ai/ad/au`) + lock-free concurrent readers |
 
 ---
@@ -282,6 +282,7 @@ Evaluated against 500 commercial carrier profiles using 60 test queries in `test
 
 ## Verification Test Suite
 
+- ✅ **Offline Unit Tests & Lint** (`tests/test_unit.py` + `ruff`): **87 / 87 Passed** in ~2.9s (SQL safety/authorizer/timeout, failover TTL, UI secret redaction, fallback paths, doc-drift guards)
 - ✅ **System Integration** (`tests/verify_system.py`): **6 / 6 Passed** (All 5 domain tools + LangGraph ReAct loop)
 - ✅ **Agent Trajectory Audit** (`tests/evaluate_agent_trajectories.py`): **20 / 20 Passed** (Routing, prompt injections, safety bounds, loop breaker). Reproducible with clean API quota; per-case results exported to `data/trajectory_results.json`.
 - ✅ **Retrieval Benchmark** (`tests/evaluate_retrieval.py`): **60 / 60 Evaluated** (Empirical ground truth across 5 retrieval strategies)
@@ -304,10 +305,13 @@ Evaluated against 500 commercial carrier profiles using 60 test queries in `test
 git clone https://github.com/yyouretoast/freightiq.git
 cd freightiq
 
-# Using venv
+# Using uv (matches CI)
+uv sync --locked --extra dev
+
+# Or using venv + pip
 python -m venv venv
 source venv/bin/activate  # Windows: venv\Scripts\activate
-pip install -r requirements.txt
+pip install -e ".[dev]"   # Runtime only: pip install -r requirements.txt
 ```
 
 ### 3. Environment Variables
@@ -344,6 +348,10 @@ streamlit run app.py
 
 ### 6. Running Tests
 ```bash
+# Lint & fast offline unit suite
+ruff check .
+pytest -v
+
 # Run integration tests
 python -m tests.verify_system
 
@@ -370,9 +378,11 @@ FreightIQ has native LangSmith distributed tracing pre-integrated via LangGraph.
 
 ```text
 freightiq/
-├── .github/workflows/             # CI/CD & Automated Mirroring
-│   ├── verify.yml                 # Test verification suite
-│   └── sync_to_hf.yml             # Automated Hugging Face Spaces sync
+├── .github/
+│   ├── dependabot.yml             # Weekly grouped dependency updates
+│   └── workflows/                 # CI/CD & Automated Mirroring
+│       ├── verify.yml             # Test verification suite
+│       └── sync_to_hf.yml         # Automated Hugging Face Spaces sync
 ├── agent/                         # Agent orchestration
 │   ├── graph.py                   # LangGraph definition & conditional edges
 │   ├── models.py                  # Multi-provider LLM factory & failover
@@ -393,19 +403,23 @@ freightiq/
 │   ├── generate_benchmark_chart.py # Retrieval benchmark chart generator
 │   └── seed_db.py                 # Primary database seeder
 ├── tests/
+│   ├── test_unit.py               # Offline unit & guardrail test suite (87 tests)
 │   ├── verify_system.py           # Integration smoke test
 │   ├── evaluate_retrieval.py      # 60-query retrieval benchmark
 │   ├── evaluate_agent_trajectories.py # 20-case trajectory & guardrail test
 │   └── stress_test_concurrency.py # SQLite concurrency test
 ├── utils/
-│   └── locks.py                   # Thread-safe concurrency locks
+│   ├── locks.py                   # Thread-safe concurrency locks
+│   └── security.py                # Secret redaction & API-key validation
 ├── app.py                         # Streamlit UI
 ├── Dockerfile                     # Optional self-hosted/fallback container
 ├── config.py                      # Global configuration
 ├── AGENTS.md                      # Operational guidelines for AI coding agents
 ├── DATA.md                        # Dataset schema & provenance
+├── SECURITY.md                    # Vulnerability reporting policy
 ├── pyproject.toml                 # Package configuration
-└── requirements.txt               # Dependencies
+├── requirements.txt               # Runtime dependencies (synced with pyproject.toml)
+└── uv.lock                        # Reproducible dependency lockfile
 ```
 
 ---

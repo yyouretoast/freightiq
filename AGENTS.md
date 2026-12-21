@@ -5,7 +5,7 @@ FreightIQ is a freight carrier query routing and retrieval system. It utilizes L
 
 ## 2. Core Operational Directives
 When inspecting, refactoring, or extending FreightIQ:
-1. **Never Break Read-Only SQL Safety**: The SQL tool must always enforce `SELECT`-only statements, wrap user queries in a bounded subquery `LIMIT 25`, and open SQLite via `file:DB?mode=ro`.
+1. **Never Break Read-Only SQL Safety**: The SQL tool must always enforce `SELECT`/`WITH`-only statements, wrap user queries in a bounded subquery `LIMIT 25` (with `fetchmany()`), open SQLite via percent-encoded `file:DB?mode=ro` (`_ro_sqlite_uri`), and keep the read-only `set_authorizer` and `set_progress_handler` deadline active.
 2. **Preserve Fallbacks**:
    - `rag/reranker.py` must maintain the dense embedding cosine fallback if the CrossEncoder fails to load.
    - `agent/tools.py::web_search` must maintain the DuckDuckGo (`ddgs`) fallback if `TAVILY_API_KEY` is not provided.
@@ -18,6 +18,10 @@ When inspecting, refactoring, or extending FreightIQ:
 ## 3. Standard Verification Commands
 Always run these commands before committing changes:
 ```bash
+# Lint & fast offline unit tests (CI gate)
+ruff check .
+pytest -v
+
 # Integration verification test suite (all 5 tools & LangGraph loop)
 python -m tests.verify_system
 
@@ -38,4 +42,6 @@ python -m tests.stress_test_concurrency
 - `rag/reranker.py`: Two-stage neural cross-encoder with cosine fallback.
 - `rag/retriever.py`: Hybrid SQLite + ChromaDB query abstraction.
 - `scripts/seed_db.py`: Primary database generation and vector ingestion script.
+- `utils/security.py`: Secret redaction and API-key placeholder validation helpers.
+- `tests/test_unit.py`: Fast offline unit tests and mechanical guardrail checks.
 - `app.py`: Streamlit frontend with token streaming and user Groq key override.

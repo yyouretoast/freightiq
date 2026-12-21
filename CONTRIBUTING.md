@@ -20,6 +20,8 @@ streamlit run app.py
 Run all four verification commands from `README.md` (§ Verification Test Suite) and paste the output into the PR description:
 
 ```bash
+ruff check .
+pytest -v
 python -m tests.verify_system
 python -m tests.evaluate_retrieval
 python -m tests.evaluate_agent_trajectories
@@ -29,7 +31,7 @@ python -m tests.stress_test_concurrency
 ## Ground rules
 
 - **Style / lint**: follow the `ruff` configuration in `pyproject.toml`.
-- **Database access**: the SQL tool must stay `SELECT`-only, wrapped in a bounded subquery (`LIMIT 25`), and opened via `file:DB?mode=ro`. Never introduce non-standard SQLite initialization outside `scripts/seed_db.py`.
+- **Database access**: the SQL tool must stay `SELECT`/`WITH`-only, wrapped in a bounded subquery (`LIMIT 25`), opened via percent-encoded `file:DB?mode=ro`, and guarded by `set_authorizer` and `set_progress_handler`. Never introduce non-standard SQLite initialization outside `scripts/seed_db.py`.
 - **Fallbacks are load-bearing**: preserve the CrossEncoder cosine fallback (`rag/reranker.py`), the DuckDuckGo fallback (`agent/tools.py`), and the sibling-model failover (`agent/nodes.py`).
 - **Guardrails are load-bearing**: keep turn-scoped loop detection and the 8-message context window intact (see `AGENTS.md`).
 - **One scope per PR**: keep changes focused; large refactors are best discussed first in an issue.

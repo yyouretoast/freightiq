@@ -9,7 +9,7 @@ In freight logistics, subtle distinctions—such as "temperature monitoring for 
 We implement a two-stage retrieval pipeline:
 1. **First-Stage Hybrid Recall:** Retrieve candidate pool of $N=15$ documents using Reciprocal Rank Fusion (RRF) combining SQLite FTS5 BM25 and ChromaDB vector search.
 2. **Second-Stage Precision Re-Ranking:** Re-rank the candidate documents using a pre-trained neural Cross-Encoder (`Xenova/ms-marco-MiniLM-L-6-v2`) running on ONNX Runtime via `fastembed`. The cross-encoder performs full cross-attention over `(query, document)` token pairs simultaneously, scoring passage relevance directly over token cross-attention.
-3. **Resilient Fallback:** If the Cross-Encoder model fails to download or initialize (e.g., HuggingFace Hub rate limits, offline air-gapped environments), the reranker automatically falls back to dense embedding cosine similarity without throwing unhandled exceptions.
+3. **Resilient Fallback:** If the Cross-Encoder model fails to download or initialize (e.g., HuggingFace Hub rate limits, offline air-gapped environments), the reranker automatically falls back to dense embedding cosine similarity without throwing unhandled exceptions, using a 300s retry cooldown (`_CROSS_ENCODER_FAILED_AT`) so transient failures self-heal.
 
 ## Consequences
 ### Positive
