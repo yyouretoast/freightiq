@@ -1148,10 +1148,11 @@ class TestEvalIntegrityAndDocSync:
         for expected in (f"{cosine_lat} ms", f"{ce_lat} ms", cosine_mrr, f"{sqlite_lat} ms"):
             assert expected in adr002_md, f"ADR-002 missing benchmark value {expected}"
 
+        sqlite_approx = f"~{float(sqlite_lat):.1f} ms"
         assert "~5 ms" not in readme_md
         assert "~5 ms" not in adr001_md
-        assert "~3.7 ms" in readme_md
-        assert "~3.7 ms" in adr001_md
+        assert sqlite_approx in readme_md
+        assert sqlite_approx in adr001_md
 
     def test_eval_fails_loudly_on_empty_targets(self, tmp_path, monkeypatch):
         import sqlite3

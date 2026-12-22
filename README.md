@@ -10,7 +10,7 @@ pinned: false
 
 # FreightIQ
 
-Freight carrier query routing engine built with LangGraph. Resolves discrete constraints (states, equipment, safety ratings) via ~3.7 ms read-only SQLite queries and qualitative operational capabilities via hybrid FTS5 BM25 + dense vector retrieval with neural Cross-Encoder re-ranking.
+Freight carrier query routing engine built with LangGraph. Resolves discrete constraints (states, equipment, safety ratings) via ~1.4 ms read-only SQLite queries and qualitative operational capabilities via hybrid FTS5 BM25 + dense vector retrieval with neural Cross-Encoder re-ranking.
 
 [![Hugging Face Spaces](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Spaces-blue?style=flat-square)](https://huggingface.co/spaces/yyouretoast/freightiq)
 [![FreightIQ Verification CI](https://github.com/yyouretoast/freightiq/actions/workflows/verify.yml/badge.svg)](https://github.com/yyouretoast/freightiq/actions/workflows/verify.yml)
@@ -21,14 +21,15 @@ Freight carrier query routing engine built with LangGraph. Resolves discrete con
 > **Repository:** [github.com/yyouretoast/freightiq](https://github.com/yyouretoast/freightiq)
 
 <p align="center">
-  <video src="docs/assets/demo_github.mp4" controls muted loop preload="metadata" width="100%">
-  </video>
+  <a href="docs/assets/demo_freightiq.mp4">
+    <img src="docs/assets/demo_preview.gif" alt="FreightIQ 15-second animated demo showing SQL routing, hybrid Cross-Encoder re-ranking, and FMCSA safety gating" width="100%">
+  </a>
 </p>
 
 <p align="center">
-  <em>Demo: Multi-tool routing across SQLite structured queries, ChromaDB semantic search, NMFC freight calculation, and FMCSA safety verification.</em>
+  <em>15s product demo: deterministic SQL routing (1.42 ms), hybrid ONNX Cross-Encoder re-ranking (0.781 MRR), and mandatory FMCSA safety gating.</em>
   <br>
-  <sub><em>If the video does not play inline, <a href="docs/assets/demo_github.mp4">open the raw file</a> or try the <a href="https://huggingface.co/spaces/yyouretoast/freightiq">live interactive demo</a>.</em></sub>
+  <sub><em>Click the preview for the <a href="docs/assets/demo_freightiq.mp4">HD MP4 (1.0 MB)</a> or try the <a href="https://huggingface.co/spaces/yyouretoast/freightiq">live interactive demo</a>.</em></sub>
 </p>
 
 ---
@@ -55,7 +56,7 @@ Freight carrier query routing engine built with LangGraph. Resolves discrete con
 
 ## Key Features
 
-- **Dual-Modality Query Routing** — Deterministic constraints resolved by read-only SQLite in ~3.7 ms; qualitative capabilities via hybrid FTS5 BM25 + dense ChromaDB retrieval, RRF-fused and neural Cross-Encoder re-ranked (**Hit@1 0.717 → MRR 0.781** on the 60-query benchmark).
+- **Dual-Modality Query Routing** — Deterministic constraints resolved by read-only SQLite in ~1.4 ms; qualitative capabilities via hybrid FTS5 BM25 + dense ChromaDB retrieval, RRF-fused and neural Cross-Encoder re-ranked (**Hit@1 0.717 · MRR 0.781**; cosine fallback **26.4 ms**).
 - **Five Domain Tools** — `carrier_sql_query`, `carrier_semantic_search`, `check_fmcsa_authority` (live USDOT compliance gating), `freight_class_calculator` (NMFC density tiers & exception rules), and `web_search` (Tavily → DuckDuckGo fallback).
 - **Compliance-First Safety Gating** — Mandatory federal safety-rating enforcement (`FAIL — DO NOT DISPATCH` for unsatisfactory ratings); zero-row relaxation and fallback logic can never weaken safety or hazmat filters.
 - **Agent Resilience** — Sibling-model failover with automated cooldown, turn-scoped loop breaker, 8-message context window, and bounded tool output — engineered against Groq free-tier rate limits and model hallucinated SQL.
@@ -68,7 +69,7 @@ Freight carrier query routing engine built with LangGraph. Resolves discrete con
 Commercial freight inquiries fall into two distinct retrieval categories:
 
 - **Deterministic Relational Queries** (e.g., *"Find flatbed carriers in Ohio with a satisfactory safety rating"*):  
-  Dense vector search approximates semantic similarity and can retrieve carriers in adjacent states or with missing certifications. These queries route to **SQLite**, where discrete constraints evaluate with 100% precision in ~3.7 ms (measured).
+  Dense vector search approximates semantic similarity and can retrieve carriers in adjacent states or with missing certifications. These queries route to **SQLite**, where discrete constraints evaluate with 100% precision in ~1.4 ms (measured).
 
 - **Qualitative Domain Queries** (e.g., *"Carriers specializing in perishable pharmaceutical cold chain with continuous monitoring"*):  
   Relational schemas cannot easily filter descriptive operational capabilities, equipment details, or specialized handling terms. These queries route to a **hybrid search pipeline** (FTS5 BM25 + dense ChromaDB embeddings fused via RRF and re-ranked with a neural Cross-Encoder).
@@ -151,6 +152,19 @@ flowchart TD
     Router -- "No (Synthesis)" --> Output
 ```
 
+### Quick 30-Second Example
+
+```text
+> "Flatbed carriers in OH with a satisfactory safety rating"
+  ↳ carrier_sql_query (1.42 ms · ?mode=ro · LIMIT 25) → exact matching rows
+
+> "GDP pharma cold chain with continuous -20°F monitoring"
+  ↳ carrier_semantic_search (FTS5 + ChromaDB → RRF → ONNX Cross-Encoder) → 0.781 MRR
+
+> "Check FMCSA authority for USDOT 3129371"
+  ↳ check_fmcsa_authority (QCMobile / local fallback) → FAIL — DO NOT DISPATCH
+```
+
 ---
 
 ## Tools
@@ -191,25 +205,33 @@ flowchart TD
 Evaluated against 500 commercial carrier profiles using 60 test queries in `tests/evaluate_retrieval.py`:
 
 <p align="center">
-  <img src="docs/assets/retrieval_benchmark.png" alt="FreightIQ Multi-Strategy Retrieval Benchmark" width="100%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/retrieval_benchmark_dark.png">
+    <img src="docs/assets/retrieval_benchmark.png" alt="FreightIQ Multi-Strategy Retrieval Benchmark" width="100%">
+  </picture>
 </p>
 
 ### Overall Metrics (60 Queries)
 
 | Retrieval Strategy | Hit@1 | Hit@3 | Hit@5 | MRR | Latency |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **SQLite Exact Query** | **1.000** | **1.000** | **1.000** | **1.000** | **3.65 ms** |
-| **ChromaDB Base Vector** | 0.317 | 0.567 | 0.683 | 0.445 | 17.06 ms |
-| **FTS5 Lexical Search (BM25)** | 0.467 | 0.583 | 0.667 | 0.535 | **6.70 ms** |
-| **Reranked Search (Cosine Fallback)** | 0.317 | 0.567 | 0.700 | 0.449 | 302.16 ms |
-| **Reranked Hybrid (Cross-Encoder + RRF)** | **0.717** | **0.833** | **0.883** | **0.781** | **501.06 ms** |
+| **SQLite Exact Query** *(Oracle Upper Bound)* | **1.000** | **1.000** | **1.000** | **1.000** | **1.42 ms** |
+| **ChromaDB Base Vector** | 0.317 | 0.567 | 0.683 | 0.445 | 18.51 ms |
+| **FTS5 Lexical Search (BM25)** | 0.467 | 0.583 | 0.667 | 0.535 | **5.52 ms** |
+| **Reranked Search (Cosine Fallback)** | 0.317 | 0.567 | 0.700 | 0.449 | **26.40 ms** |
+| **Reranked Hybrid (Cross-Encoder + RRF)** | **0.717** | **0.833** | **0.883** | **0.781** | 510.33 ms |
 
 > *Latency column: per-query mean measured by `tests/evaluate_retrieval.py` on a local CPU workstation (warm singletons, 60 queries), exported in `data/benchmark_results.json`. Figures are hardware-dependent — re-run the benchmark to regenerate for your environment.*
+>
+> *Note on Oracle Baseline:* **SQLite Exact Query** executes ground-truth `case["sql"]` directly as an upper-bound reference; it does not evaluate NL-to-SQL or `carrier_sql_query` translation.
 
 > *Note on Metrics:* Evaluated as Hit@k (Success@k), measuring whether at least one qualified carrier appears in the top-$k$ candidates. In freight dispatch routing, operators require top viable candidates rather than full database sweeps; with qualitative queries matching 18–163 carriers in the synthetic corpus, Hit@5 measures candidate discovery success.
 
 <p align="center">
-  <img src="docs/assets/retrieval_latency_tradeoff.png" alt="FreightIQ Retrieval Latency vs Accuracy Pareto Trade-Off" width="100%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/retrieval_latency_tradeoff_dark.png">
+    <img src="docs/assets/retrieval_latency_tradeoff.png" alt="FreightIQ Retrieval Latency vs Accuracy Pareto Trade-Off" width="100%">
+  </picture>
 </p>
 
 <details>
@@ -217,7 +239,10 @@ Evaluated against 500 commercial carrier profiles using 60 test queries in `test
 <br>
 
 <p align="center">
-  <img src="docs/assets/retrieval_stratified_categories.png" alt="FreightIQ Stratified Retrieval Performance Across Query Categories" width="100%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/retrieval_stratified_categories_dark.png">
+    <img src="docs/assets/retrieval_stratified_categories.png" alt="FreightIQ Stratified Retrieval Performance Across Query Categories" width="100%">
+  </picture>
 </p>
 
 | Category | Description | Base Vector Hit@1 (MRR) | FTS5 BM25 Hit@1 (MRR) | Hybrid Cross-Encoder Hit@1 (MRR) |
@@ -229,15 +254,15 @@ Evaluated against 500 commercial carrier profiles using 60 test queries in `test
 </details>
 
 ### Key Findings
-1. **Lexical Retrieval Impact:** FTS5 BM25 retrieves exact domain tokens at a fraction of neural-pipeline cost (~6.7 ms vs ~501 ms measured end-to-end), outperforming dense vector search on structured constraint terms.
+1. **Lexical Retrieval Impact:** FTS5 BM25 retrieves exact domain tokens at a fraction of neural-pipeline cost (~5.5 ms vs ~510 ms measured end-to-end), outperforming dense vector search on structured constraint terms.
 2. **Consensus Ranking:** RRF ($k=60$) successfully balances lexical keyword recall with dense semantic breadth.
 3. **Cross-Encoder Re-Ranking Impact:** Cross-encoder re-ranking increases **Overall Hit@1 from 0.317 to 0.717 (+126.2%)** and **MRR from 0.445 to 0.781 (+75.5%)** across the 60 benchmark queries.
-4. **Pareto Trade-Off Justification:** As shown in Figure 2, deterministic relational queries are resolved in ~3.7 ms (measured) with 1.000 MRR via SQLite, preventing unnecessary invocation of the ~501 ms neural cross-encoder pipeline.
+4. **Pareto Trade-Off Justification:** As shown in Figure 2, deterministic relational queries resolve in ~1.4 ms (measured oracle baseline) with 1.000 MRR via SQLite, and cosine fallback executes in **26.4 ms** (11.4× faster after embedding reuse), avoiding unnecessary invocation of the ~510 ms neural cross-encoder pipeline.
 
 ---
 
 ## Engineering Trade-offs & Limitations
-- **Cross-Encoder Compute Latency (~501 ms measured via ONNX Runtime)**: Cross-encoder scoring over the top-15 candidate pool (`fastembed` / ONNX Runtime) measured ~501 ms mean per query on a local CPU workstation (down from ~723 ms under PyTorch, vs ~3.7 ms SQLite, ~6.7 ms FTS5 BM25, ~17.1 ms dense vector; see `data/benchmark_results.json`). Hardware-dependent: interactive single-query usage remains within conversational thresholds; batch retrieval requires GPU acceleration or earlier candidate pruning.
+- **Cross-Encoder Compute Latency (~510 ms measured via ONNX Runtime)**: Cross-encoder scoring over the top-15 candidate pool (`fastembed` / ONNX Runtime) measured ~510 ms mean per query on a local CPU workstation (down from ~723 ms under PyTorch; vs ~1.4 ms SQLite oracle, ~5.5 ms FTS5 BM25, ~18.5 ms dense vector, and **~26.4 ms** cosine fallback after embedding reuse; see `data/benchmark_results.json`). Hardware-dependent: interactive single-query usage remains within conversational thresholds; batch retrieval requires GPU acceleration or earlier candidate pruning.
 - **Multi-Constraint Semantic Falloff (0.600 Hit@1)**: When queries combine discrete attributes with free-form requirements (e.g., *"California flatbed carriers specializing in semiconductors"*), unranked dense and lexical search drop to 0.150 Hit@1, while the cross-encoder reaches 0.600 Hit@1 (0.800 Hit@5). Discrete constraints are routed to SQLite to avoid semantic approximation on structured terms (Figure 3).
 - **Single-Vendor Sibling Failover**: Intra-provider failover switches between `qwen/qwen3.8-27b` and `openai/gpt-oss-120b` on Groq with an automated 5-minute recovery cooldown. This mitigates per-model rate limits and transient 503s, but account-level quota exhaustion affects both siblings. Production deployments can configure fallback providers (OpenAI or local Ollama).
 - **Single-Turn Tool Binding (`parallel_tool_calls=False`)**: To prevent duplicate tool executions and fit within the 950-token output budget (Groq OTPM safety cap), models are configured with `parallel_tool_calls=False`. For multi-part queries, the agent executes the primary tool first and handles follow-up requests in subsequent turns.
@@ -271,7 +296,7 @@ Evaluated against 500 commercial carrier profiles using 60 test queries in `test
 
 | Routing Modality | Example Query | Active Path | Execution & Precision Rationale |
 | :--- | :--- | :--- | :--- |
-| **Deterministic Relational Filter** | *"Find flatbed carriers in Ohio with a satisfactory safety rating."* | `carrier_sql_query` | Evaluates discrete constraints (`hq_state = 'OH'`, `equipment_types`, `safety_rating`) in ~3.7 ms (measured) with exact matching, avoiding approximate nearest-neighbor errors on discrete attributes. |
+| **Deterministic Relational Filter** | *"Find flatbed carriers in Ohio with a satisfactory safety rating."* | `carrier_sql_query` | Evaluates discrete constraints (`hq_state = 'OH'`, `equipment_types`, `safety_rating`) in ~1.4 ms (measured oracle baseline) with exact matching, avoiding approximate nearest-neighbor errors on discrete attributes. |
 | **Unstructured Domain Jargon** | *"Carriers specializing in perishable pharmaceutical cold chain with continuous temp monitoring."* | `carrier_semantic_search` | FTS5 BM25 + dense ChromaDB embeddings fused via RRF ($k=60$) and re-ranked with `Xenova/ms-marco-MiniLM-L-6-v2` via ONNX Runtime (`fastembed`, 0.727 MRR). |
 | **Automated Zero-Row Relaxation** | *"Find carriers headquartered in Alaska with refrigerated units handling hazmat."* | `carrier_sql_query` | Zero rows match strict multi-clause conditions; tool preserves compliance/hazmat constraints and returns alternative candidates with notice. |
 | **Federal Authority & Safety Gating** | *"Check the FMCSA operating authority and safety audit status for USDOT 3780770."* | `check_fmcsa_authority` | Queries the federal QCMobile REST service (or simulated demonstration registry fallback) to enforce mandatory compliance gating (`PASS`, `WARNING`, or `FAIL — DO NOT DISPATCH`). |
@@ -288,9 +313,18 @@ Evaluated against 500 commercial carrier profiles using 60 test queries in `test
 - ✅ **Retrieval Benchmark** (`tests/evaluate_retrieval.py`): **60 / 60 Evaluated** (Empirical ground truth across 5 retrieval strategies)
 - ✅ **Concurrency Stress Test** (`tests/stress_test_concurrency.py`): **15 / 15 Passed** (Zero errors under concurrent SQLite WAL load)
 
+<details>
+<summary><strong>View Agent Routing Trajectory Matrix (20 evaluated cases — click to expand)</strong></summary>
+<br>
+
 <p align="center">
-  <img src="docs/assets/agent_trajectory_matrix.png" alt="FreightIQ Agent Routing Trajectory & Guardrail Compliance Matrix" width="100%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/agent_trajectory_matrix_dark.png">
+    <img src="docs/assets/agent_trajectory_matrix.png" alt="FreightIQ Agent Routing Trajectory & Guardrail Compliance Matrix" width="100%">
+  </picture>
 </p>
+
+</details>
 
 ---
 
@@ -391,7 +425,7 @@ freightiq/
 │   └── tools.py                   # 5 domain tools
 ├── docs/
 │   ├── adr/                       # Architecture Decision Records (ADR-001 to 004)
-│   └── assets/                    # Benchmark figures & demo video (demo_github.mp4)
+│   └── assets/                    # Light/dark benchmark figures & 15s demo media
 ├── rag/                           # Data storage & retrieval
 │   ├── generate_carriers.py       # 500-profile dataset generator
 │   ├── setup_sqlite.py            # SQLite & FTS5 table initialization

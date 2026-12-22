@@ -5,149 +5,131 @@
       "hit@3": 1.0,
       "hit@5": 1.0,
       "mrr": 1.0,
-      "latency_ms": 3.65
+      "latency_ms": 1.42
     },
     "ChromaDB Base Vector": {
       "hit@1": 0.317,
       "hit@3": 0.567,
       "hit@5": 0.683,
       "mrr": 0.445,
-      "latency_ms": 17.06
+      "latency_ms": 18.51
     },
     "FTS5 Lexical Search (BM25)": {
       "hit@1": 0.467,
       "hit@3": 0.583,
       "hit@5": 0.667,
       "mrr": 0.535,
-      "latency_ms": 6.7
+      "latency_ms": 5.52
     },
     "Reranked Search (Cosine)": {
       "hit@1": 0.317,
       "hit@3": 0.567,
       "hit@5": 0.7,
       "mrr": 0.449,
-      "latency_ms": 302.16
+      "latency_ms": 26.4
     },
     "Reranked Hybrid (Cross-Encoder)": {
       "hit@1": 0.717,
       "hit@3": 0.833,
       "hit@5": 0.883,
       "mrr": 0.781,
-      "latency_ms": 501.06
+      "latency_ms": 510.33
     }
   },
   "categories": {
     "Structured": {
-      "SQLite Exact Query": {
-        "hit@1": 1.0,
-        "hit@3": 1.0,
-        "hit@5": 1.0,
-        "mrr": 1.0,
-        "latency_ms": 3.26
-      },
       "ChromaDB Base Vector": {
         "hit@1": 0.35,
         "hit@3": 0.65,
         "hit@5": 0.75,
         "mrr": 0.508,
-        "latency_ms": 18.86
+        "latency_ms": 19.53
       },
       "FTS5 Lexical Search (BM25)": {
         "hit@1": 0.65,
         "hit@3": 0.85,
         "hit@5": 0.95,
         "mrr": 0.756,
-        "latency_ms": 7.89
+        "latency_ms": 5.54
       },
       "Reranked Search (Cosine)": {
         "hit@1": 0.35,
         "hit@3": 0.65,
         "hit@5": 0.8,
-        "mrr": 0.521,
-        "latency_ms": 335.56
+        "mrr": 0.518,
+        "latency_ms": 26.86
       },
       "Reranked Hybrid (Cross-Encoder)": {
         "hit@1": 0.9,
         "hit@3": 1.0,
         "hit@5": 1.0,
         "mrr": 0.942,
-        "latency_ms": 484.02
+        "latency_ms": 441.22
       }
     },
     "Qualitative": {
-      "SQLite Exact Query": {
-        "hit@1": 1.0,
-        "hit@3": 1.0,
-        "hit@5": 1.0,
-        "mrr": 1.0,
-        "latency_ms": 4.33
-      },
       "ChromaDB Base Vector": {
         "hit@1": 0.45,
         "hit@3": 0.65,
         "hit@5": 0.85,
         "mrr": 0.568,
-        "latency_ms": 16.91
+        "latency_ms": 12.79
       },
       "FTS5 Lexical Search (BM25)": {
         "hit@1": 0.6,
         "hit@3": 0.6,
         "hit@5": 0.65,
         "mrr": 0.61,
-        "latency_ms": 6.31
+        "latency_ms": 4.21
       },
       "Reranked Search (Cosine)": {
         "hit@1": 0.45,
         "hit@3": 0.65,
         "hit@5": 0.85,
         "mrr": 0.568,
-        "latency_ms": 296.03
+        "latency_ms": 18.89
       },
       "Reranked Hybrid (Cross-Encoder)": {
         "hit@1": 0.65,
         "hit@3": 0.8,
         "hit@5": 0.85,
         "mrr": 0.727,
-        "latency_ms": 523.46
+        "latency_ms": 468.93
       }
     },
     "Hybrid": {
-      "SQLite Exact Query": {
-        "hit@1": 1.0,
-        "hit@3": 1.0,
-        "hit@5": 1.0,
-        "mrr": 1.0,
-        "latency_ms": 3.38
-      },
       "ChromaDB Base Vector": {
         "hit@1": 0.15,
         "hit@3": 0.4,
         "hit@5": 0.45,
         "mrr": 0.26,
-        "latency_ms": 15.42
+        "latency_ms": 23.2
       },
       "FTS5 Lexical Search (BM25)": {
         "hit@1": 0.15,
         "hit@3": 0.3,
         "hit@5": 0.4,
         "mrr": 0.239,
-        "latency_ms": 5.91
+        "latency_ms": 6.81
       },
       "Reranked Search (Cosine)": {
         "hit@1": 0.15,
         "hit@3": 0.4,
         "hit@5": 0.45,
         "mrr": 0.26,
-        "latency_ms": 274.91
+        "latency_ms": 33.44
       },
       "Reranked Hybrid (Cross-Encoder)": {
         "hit@1": 0.6,
         "hit@3": 0.7,
         "hit@5": 0.8,
         "mrr": 0.675,
-        "latency_ms": 495.69
+        "latency_ms": 620.85
       }
     }
   },
+  "oracle_strategies": [
+    "SQLite Exact Query"
+  ],
   "total_queries": 60
 }
